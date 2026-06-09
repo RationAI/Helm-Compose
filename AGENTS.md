@@ -1,6 +1,6 @@
 # AGENTS.md — directives for AI coding agents
 
-This file is the operating manual for AI agents working in this repository. It exists alongside `README.md` (the human introduction) and `example-deployment.yaml` (the live-annotated example); read those first if you are new to the chart.
+This file is the operating manual for AI agents working in this repository. It exists alongside `README.md` (install workflow), `docs/` (per-kind user walkthroughs) and `example.yaml` (runnable showcase); read those first if you are new to the chart.
 
 The chart (`Chart.yaml` name: `production`) is a **single generic Helm chart** that turns a docker-compose-style values file into Kubernetes resources. Top-level keys in the values file describe services; templates iterate over them, filter by per-release context, and render the resource matching the service's `kind`. Helpers in `templates/_helpers.tpl` compute everything that depends on other services (internal DNS, ingress URLs, secret references, Postgres host/password, named ports) so instance files never encode cross-service knowledge by hand.
 
@@ -18,7 +18,7 @@ Read these. They are the part of this file you must internalise.
 4. **All resource names go through `namespace.resolve` / `namespace.validNamespaceKind`.** Don't reimplement `{release}-{name}` inline; don't bypass the kind/context filter. Every templated file starts the same way (see §6).
 5. **Fail loudly.** When a helper rejects input, use `fail` with a message that names the calling helper and the offending values key — mirror the style of `uri.internal` in `_helpers.tpl` (lines 38, 57, 62).
 6. **Keep this file in sync.** Any change to `_helpers.tpl`, `xValidKinds`, the values DSL, or per-kind required/optional fields requires updating the relevant section of AGENTS.md in the same change. The reference sections below are a *mirror* of the templates — when the mirror drifts, agents (including future-you) misuse the chart.
-7. **Render before claiming done.** Run `helm template --debug -f ..\deploy\instances\<instance>.yaml <release> .` against at least one real instance file and skim the output. The two `example-*.yaml` files do not exercise every code path; the production instances do.
+7. **Render before claiming done.** Run `helm template --debug -f ..\deploy\instances\<instance>.yaml <release> .` against at least one real instance file and skim the output. `example.yaml` is a small showcase and does not exercise every code path; the production instances do.
 
 ---
 
@@ -28,11 +28,11 @@ Read these. They are the part of this file you must internalise.
 helm-compose/
 ├── Chart.yaml                  # name: production, v0.1.0
 ├── AGENTS.md                   # this file
-├── README.md                   # human introduction
-├── BACKUP_RESTORE.md           # CloudNativePG snapshot restore notes
-├── example-deployment.yaml     # fully annotated values DSL example
-├── example-minimal.yaml        # minimal Keycloak-less example
-├── .helmignore                 # excludes /charts and /instances
+├── README.md                   # install workflow + repo overview
+├── example.yaml                # runnable showcase of every kind
+├── docs/                       # per-kind tutorial walkthroughs (user-facing)
+├── mixins/                     # standalone hand-applied manifests (e.g. CNPG restore)
+├── .helmignore                 # excludes /charts
 ├── charts/                     # unused, excluded from package
 └── templates/
     ├── _helpers.tpl            # helper functions (the dynamic-value layer)
@@ -66,7 +66,7 @@ Every instance values file declares a set of `x*` globals plus a flat map of nam
 | `xAdditionalNoProxy` | list of strings | Folded into the comma-joined value produced by `env.noproxy`. |
 | `xGlobalUser` / `xGlobalGroup` / `xGlobalFsGroup` | int | Pod securityContext defaults: 1000 / 1000 / 1002. Overridable per-service via `pod.user` / `pod.group` / `pod.fsGroup`. |
 
-**Keep in sync:** `_helpers.tpl` (`namespace.resolve`, `namespace.validNamespaceKind`), `example-deployment.yaml`, `templates/deployment.yaml`, `templates/ingress.yaml`.
+**Keep in sync:** `_helpers.tpl` (`namespace.resolve`, `namespace.validNamespaceKind`), `example.yaml`, `docs/globals.md`, `templates/deployment.yaml`, `templates/ingress.yaml`.
 
 ---
 
@@ -268,9 +268,12 @@ helm template -f ../deploy/instances/aigopath-dev.yaml test-core . > /tmp/after.
 diff /tmp/before.yaml /tmp/after.yaml
 ```
 
-Quick-loop fixtures:
-- `example-minimal.yaml` — smallest values surface, fastest render.
-- `example-deployment.yaml` — annotated reference; useful for reading patterns, slower to render.
+Quick-loop fixture: `example.yaml` — smallest renderable surface that exercises every kind.
+
+```sh
+helm template -f example.yaml demo-persist .
+helm template -f example.yaml demo-core    .
+```
 
 Before reporting a change complete:
 1. Render at least one production instance file from `..\deploy\instances\` for every release context the change might touch.

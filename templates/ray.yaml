@@ -14,7 +14,13 @@ kind: RayService
 metadata:
   name: {{ $contextNamespace }}
 spec:
-  serveConfigV2: {{ $context.serveConfigV2 | toYaml | indent 2 }}
+{{- if kindIs "string" $context.serveConfigV2 }}
+  serveConfigV2: |
+{{ $context.serveConfigV2 | indent 4 }}
+{{- else }}
+  serveConfigV2:
+{{ $context.serveConfigV2 | toYaml | indent 4 }}
+{{- end }}
 
   rayClusterConfig:
     rayVersion: {{ default "2.24.0" $context.rayVersion }}
