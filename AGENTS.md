@@ -47,7 +47,7 @@ helm-compose/
     └── $tests.yaml             # helm test scaffold
 ```
 
-Reference deployments (separate repo): `..\deploy\instances\*.yaml` — `aigopath-dev.yaml`, `aigopath-platform.yaml`, `academic-production.yaml`, `academic-testing.yaml`, `mou-production.yaml`, `minimal-with-keycloak.yaml`, and others.
+Reference deployments (separate repo): `..\deploy\instances\*.yaml` — `academic-testing.yaml` (canonical example), `academic-production.yaml`, `mou-production.yaml`, `minimal-with-keycloak.yaml`, `aigopath-dev.yaml`, `aigopath-platform.yaml`, and others.
 
 ---
 
@@ -258,13 +258,13 @@ Render against a real instance and inspect — this is the loop for any change.
 
 ```sh
 # From the chart root. Use a release name that matches an xDeployment entry in the file.
-helm template --debug -f ../deploy/instances/aigopath-dev.yaml test-core .
-helm template --debug -f ../deploy/instances/aigopath-dev.yaml test-data .
+helm template --debug -f ../deploy/instances/academic-testing.yaml test-core .
+helm template --debug -f ../deploy/instances/academic-testing.yaml test-data .
 
 # Save to file for diffing across changes:
-helm template -f ../deploy/instances/aigopath-dev.yaml test-core . > /tmp/before.yaml
+helm template -f ../deploy/instances/academic-testing.yaml test-core . > /tmp/before.yaml
 # ...edit...
-helm template -f ../deploy/instances/aigopath-dev.yaml test-core . > /tmp/after.yaml
+helm template -f ../deploy/instances/academic-testing.yaml test-core . > /tmp/after.yaml
 diff /tmp/before.yaml /tmp/after.yaml
 ```
 
