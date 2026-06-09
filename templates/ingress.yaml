@@ -1,0 +1,106 @@
+{{- $ := . }}
+{{- range $contextKey, $context := .Values }}
+{{- $kind := include "namespace.validNamespaceKind" (list $ $contextKey) | trim }}
+{{- if $kind }}
+{{- $contextNamespace := include "namespace.resolve" (list $ "YAML template: ingress" $contextKey) }}
+{{- if and $contextNamespace (eq $kind "deployment") $context.ingress }}
+{{- $stripPrefix := false }}
+{{- if and $context.ingress.pathprefix (not $context.ingress.prefixIgnore) }}
+  {{- $stripPrefix = or (not (kindIs "string" $context.ingress.pathprefix)) (ne $context.ingress.pathprefix "/") }}
+{{- end }}
+---
+{{- if $.Values.xNetworkPolicy.enabled }}
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: {{ $contextNamespace }}-network-policy
+  namespace: {{ $.Release.Namespace }}
+spec:
+  ingress:
+    - from:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: {{ $.Values.xNetworkPolicy.name }}
+      ports:
+        - port: {{ include "utils.httpPort" (list $ $contextKey "pod") }}
+          protocol: TCP
+  podSelector: {}
+  policyTypes:
+    - Ingress
+---
+{{- end }}
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata:
+  name: {{ $contextNamespace }}
+  annotations:
+    kubernetes.io/ingress.class: nginx
+    kubernetes.io/tls-acme: "true"
+    cert-manager.io/cluster-issuer: "letsencrypt-prod"
+    nginx.ingress.kubernetes.io/proxy-body-size: 50000m
+    nginx.ingress.kubernetes.io/proxy-buffer-size: "8k"
+    nginx.org/client-max-body-size: 50000m
+{{- if $stripPrefix }}
+    nginx.ingress.kubernetes.io/use-regex: "true"
+    nginx.ingress.kubernetes.io/rewrite-target: /$2
+{{- end }}
+spec:
+  tls:
+  - hosts:
+      - {{ $context.ingress.domainname | quote }}
+    secretName: {{ $context.ingress.domainname | replace "." "-" }}
+  rules:
+  - host: {{ $context.ingress.domainname }}
+    http:
+      paths:
+{{- if (kindIs "slice" $context.ingress.pathprefix) }}
+    {{- range $path := $context.ingress.pathprefix }}
+      {{- if $stripPrefix }}
+        - path: "{{ $path }}(/|$)(.*)"
+          pathType: ImplementationSpecific
+      {{- else }}
+        - path: {{ $path }}
+          pathType: "Prefix"
+      {{- end }}
+          backend:
+            service:
+              name: {{ $contextNamespace }}
+              port:
+                number: {{ include "utils.httpPort" (list $ $contextKey "service") }}
+    {{- end}}
+{{- else if $context.ingress.pathprefix }}
+  {{- if $stripPrefix }}
+        - path: "{{ $context.ingress.pathprefix }}(/|$)(.*)"
+          pathType: ImplementationSpecific
+  {{- else }}
+        - path: {{ $context.ingress.pathprefix }}
+          pathType: "Prefix"
+  {{- end }}
+          backend:
+            service:
+              name: {{ $contextNamespace }}
+              port:
+                number: {{ include "utils.httpPort" (list $ $contextKey "service") }}
+{{- end }}
+{{- if (kindIs "slice" $context.ingress.exactpath) }}
+    {{- range $path := $context.ingress.exactpath }}
+        - path: {{ $path }}
+          pathType: "Exact"
+          backend:
+            service:
+              name: {{ $contextNamespace }}
+              port:
+                number: {{ include "utils.httpPort" (list $ $contextKey "service") }}
+    {{- end}}
+{{- else if $context.ingress.exactpath }}
+        - path: {{ $context.ingress.exactpath }}
+          pathType: "Exact"
+          backend:
+            service:
+              name: {{ $contextNamespace }}
+              port:
+                number: {{ include "utils.httpPort" (list $ $contextKey "service") }}
+{{- end }}
+{{- end }}{{- /*end test kind service*/ -}}
+{{- end }}{{- /*end if kind*/ -}}
+{{- end }}

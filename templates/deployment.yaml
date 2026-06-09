@@ -1,0 +1,355 @@
+{{- $ := . }}
+{{- range $contextKey, $context := .Values }}
+{{- $kind := include "namespace.validNamespaceKind" (list $ $contextKey) | trim }}
+{{- if $kind }}
+{{- $contextNamespace := include "namespace.resolve" (list $ "YAML template: deployment" $contextKey) }}
+{{- if and $contextNamespace (or (eq $kind "deployment") (eq $kind "ballancer")) }}
+{{- $_definedInitContainers := false }}
+
+{{- $defaultUser := default 1000 $.Values.xGlobalUser }}
+{{- $defaultGroup := default 1000 $.Values.xGlobalGroup }}
+{{- $defaultFsGroup := default 1002 $.Values.xGlobalFsGroup }}
+
+{{- $definesPorts := or $context.ports (and $context.port $context.pod.targetPort) }}
+{{- if $definesPorts }}
+{{- if (eq $kind "deployment") }}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ $contextNamespace }}
+spec:
+  selector:
+    app: {{ $contextNamespace }}
+{{- if and $context.port $context.pod.targetPort }}
+  ports:
+  - port: {{ $context.port }}
+    name: http
+    targetPort: {{ $context.pod.targetPort }}
+{{- else if $context.ports -}}
+  ports:
+{{- range $key, $val := $context.ports }}
+  - port: {{ $val.port }}
+    name: {{ $key }}
+    targetPort: {{ $val.targetPort }}
+{{- end }}
+{{- end }}
+{{- /* else ballancer */ -}}{{- else }}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ $contextNamespace }}
+spec:
+  type: LoadBalancer
+{{- if eq $context.ipv6 "dual" }}
+  ipFamilyPolicy: PreferDualStack
+{{- else }}
+  ipFamilyPolicy: SingleStack
+{{- end }}
+{{- if eq $context.ipv6 "only" }}
+  ipFamilies:
+  - IPv6
+{{- else }}
+  ipFamilies:
+  - IPv4
+{{- end }}
+  selector:
+    app: {{ $contextNamespace }}
+{{- if and $context.port $context.pod.targetPort}}
+  ports:
+  - port: {{ $context.port }}
+    name: http
+    targetPort: {{ $context.pod.targetPort }}
+{{- else if $context.ports -}}
+  ports:
+{{- range $key, $val := $context.ports }}
+  - port: {{ $val.port }}
+    name: {{ $key }}
+    targetPort: {{ $val.targetPort }}
+{{- end }}
+{{- end }}
+{{- end }}
+{{- /* End testing if ports are defined, otherwise service is not set up*/ -}}{{- end }}
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: {{ $contextNamespace }}
+spec:
+  selector:
+    matchLabels:
+      app: {{ $contextNamespace }}
+  replicas: {{ default 1 $context.pod.replicas }}
+  template:
+    metadata:
+      labels:
+        app: {{ $contextNamespace }}
+      {{- if $context.annotations }}
+      annotations:
+        {{- range $key, $value := $context.annotations }}
+        {{ $key }}: "{{ $value }}"
+        {{- end }}
+      {{- end }}
+    spec:
+{{- if $context.pod.serviceAccountName }}
+      serviceAccountName: {{ $context.pod.serviceAccountName }}
+{{- end }}
+      terminationGracePeriodSeconds: 5
+      securityContext:
+        fsGroup: {{ default $defaultFsGroup $context.pod.fsGroup }}
+        fsGroupChangePolicy: OnRootMismatch
+        runAsNonRoot: true
+        seccompProfile:
+          type: RuntimeDefault
+{{- if and $context.init (kindIs "map" $context.init) }}
+{{- $_definedInitContainers = true }}
+      initContainers:
+      - name: init-task-{{ $context.name | kebabcase }}
+        image: {{ $context.init.image }}
+        imagePullPolicy: {{ default "Always" $context.init.imagePullPolicy }}
+{{- if $context.init.command }}
+        command:
+        {{- range $val := $context.init.command }}
+        - {{ $val | quote }}
+        {{- end }}
+{{- end }}
+{{- if $context.init.args }}
+        args:          
+        {{- range $val := $context.init.args }}
+          - {{ $val | quote }}
+        {{- end }}
+{{- end }}
+{{- $initPodEnv := ternary $context.env $context.init.env (and (kindIs "string" $context.init.env) (eq $context.init.env "inherit")) }}
+{{- if $initPodEnv }}
+        env:
+{{- range $key, $val := $initPodEnv }}
+  {{- if and $val (kindIs "map" $val) }}  
+    {{- $helper := index $val "function" }}
+    {{- if not (kindIs "string" $helper) }}  
+      {{- fail (printf "Invalid env %s! Does not specify function name, but is an object" $key) }}
+    {{- end -}}
+
+    {{- $args := index $val "args" }}
+    {{- if not $args }}
+      {{- $args = list }}
+    {{- end }}
+    {{- $args = prepend $args $ }}
+        - name: {{ $key }}
+{{ include $helper $args | indent 10 }}  
+  {{- else }}
+        - name: {{ $key }}
+          value: {{ $val | quote }}
+  {{- end }}
+{{- end }}
+{{- end }}
+{{- if and $context.init.limits $context.init.requests }}
+        resources:
+          limits:
+            cpu: {{ $context.init.limits.cpu | default 1 }}
+            memory: {{ $context.init.limits.memory | default "1Gi" }}
+          requests:
+            cpu: {{ $context.init.requests.cpu | default 1 }}
+            memory: {{ $context.init.requests.memory | default "1Gi" }}
+{{- end }}
+{{- if $context.init.pvc }}
+        volumeMounts:
+        {{- range $vol := $context.init.pvc }}
+        - name: {{ $vol.name }}
+          mountPath: {{ $vol.mount }}
+          {{- if $vol.subPath }}
+          subPath: {{ $vol.subPath }}
+          {{- end }}
+        {{- end }}
+{{- end }}
+        securityContext:
+          privileged: false
+          runAsUser: {{ $context.init.user | default $defaultUser }}
+          runAsGroup: {{ $context.init.group | default $defaultGroup }}
+          allowPrivilegeEscalation: false
+          capabilities:
+            drop:
+            - ALL
+{{- end }} {{- /*end if init*/ -}}
+{{- if and $context.pod.awaitEnv (kindIs "map" $context.pod.awaitEnv) }}
+{{- $helper := index $context.pod.awaitEnv "function" }}
+{{- $args := index $context.pod.awaitEnv "args" }}
+{{- if or (not $args) (not $helper) }}
+  {{- fail (printf "Await request for %s must provide function and its arguments!" $contextNamespace) }}
+{{- end }}
+{{- $targetService := index $args 0 }}
+{{- $args = prepend $args $ }}
+{{- if not $_definedInitContainers }}
+      initContainers:
+{{- end }}
+      - name: wait-for-{{ $targetService | kebabcase }}
+        image: {{ $.Values.xWaitDependencyImage }}
+        imagePullPolicy: {{ default "Always" $context.pod.imagePullPolicy }}
+        env:
+        - name: URL
+{{ include $helper $args | indent 10 }}  
+        securityContext:
+          privileged: false
+          runAsUser: {{ $context.pod.user | default $defaultUser }}
+          runAsGroup: {{ $context.pod.group | default $defaultGroup }}
+          allowPrivilegeEscalation: false
+          capabilities:
+            drop:
+            - ALL
+{{- end }}         
+      containers:
+      - name: {{ $contextNamespace }}
+        image: {{ $context.pod.image }}
+        imagePullPolicy: {{ default "Always" $context.pod.imagePullPolicy }}
+{{- if $context.pod.command }}
+        command:
+        {{- range $val := $context.pod.command }}
+        - {{ $val | quote }}
+        {{- end }}
+{{- end }}
+{{- if $context.pod.args }}    
+        args:          
+        {{- range $val := $context.pod.args }}
+          - {{ $val | quote }}
+        {{- end }}
+{{- end }}
+        env:
+{{- range $key, $val := $context.env }}
+  {{- if and $val (kindIs "map" $val) }}
+    {{- $helper := index $val "function" }}
+    {{- if not (kindIs "string" $helper) }}  
+      {{- fail (printf "Invalid env %s! Does not specify function name, but is an object" $key) }}
+    {{- end -}}
+    {{- $args := index $val "args" }}
+    {{- if not $args }}
+      {{- $args = list }}
+    {{- end }}
+    {{- $args = prepend $args $ }}
+        - name: {{ $key }}
+{{ include $helper $args | indent 10 }}  
+  {{- else }}
+        - name: {{ $key }}
+          value: {{ $val | quote }}
+  {{- end }}
+{{- end }}
+{{- $probePort := "" }}
+{{- if and $context.port $context.pod.targetPort }}
+  {{- $probePort = "http" }}
+        ports:
+        - containerPort: {{ $context.pod.targetPort }}
+          name: http
+{{- else if $context.ports }}
+        ports:
+  {{- range $key, $val := $context.ports }}
+    {{- if eq $key "http" }}
+      {{- $probePort = "http" }}
+    {{- end }}
+        - containerPort: {{ $val.targetPort }}
+          name: {{ $key }}
+  {{- end }}
+{{- end }}
+{{- if $context.pod.heartbeat }}
+
+  {{- if kindIs "string" $context.pod.heartbeat }}
+
+    {{- if not $probePort }}
+      {{- fail "Heartbeat was specified but no HTTP port is defined!" }}
+    {{- end }}
+        livenessProbe:
+          httpGet:
+            path: {{ $context.pod.heartbeat }}
+            port: {{ $probePort }}
+          initialDelaySeconds: 60
+          periodSeconds: 30
+          timeoutSeconds: 20
+          failureThreshold: 6
+        readinessProbe:
+          httpGet:
+            path: {{ $context.pod.heartbeat }}
+            port: {{ $probePort }}
+          initialDelaySeconds: 60
+          periodSeconds: 20
+          timeoutSeconds: 15
+          failureThreshold: 200
+  {{- else if kindIs "map" $context.pod.heartbeat }}
+    {{- $defaultProbe := dict "initialDelaySeconds" 90 "periodSeconds" 900 "timeoutSeconds" 20 }}
+    {{- $probe := merge $defaultProbe $context.pod.heartbeat }}
+        livenessProbe: {{- toYaml $probe | nindent 10 }}
+        readinessProbe: {{- toYaml $probe | nindent 10 }}
+  {{- else }}
+    {{- fail "Heartbeat is not correctly set for '%s'!" $contextKey }}
+  {{- end }}
+{{- else }}
+
+  {{- if kindIs "map" $context.pod.livenessProbe }}
+    {{- $defaultProbe := dict "initialDelaySeconds" 90 "periodSeconds" 900 "timeoutSeconds" 20 }}
+    {{- $probe := merge $defaultProbe $context.pod.livenessProbe }}
+        livenessProbe: {{- toYaml $probe | nindent 10 }}
+  {{- end }}
+  {{- if kindIs "map" $context.pod.readinessProbe }}
+    {{- $defaultProbe := dict "initialDelaySeconds" 90 "periodSeconds" 900 "timeoutSeconds" 20 }}
+    {{- $probe := merge $defaultProbe $context.pod.readinessProbe }}
+        readinessProbe: {{- toYaml $probe | nindent 10 }}
+  {{- end }}
+
+{{- end }}
+        securityContext:
+          privileged: false
+          runAsUser: {{ $context.pod.user | default $defaultUser }}
+          runAsGroup: {{ $context.pod.group | default $defaultGroup }}
+          allowPrivilegeEscalation: false
+          capabilities:
+            drop:
+            - ALL
+        resources:
+          limits:
+            cpu: {{ $context.pod.limits.cpu }}
+            memory: {{ $context.pod.limits.memory }}
+          requests:
+            cpu: {{ $context.pod.requests.cpu }}
+            memory: {{ $context.pod.requests.memory }}
+{{- if $context.pod.pvc }}
+        volumeMounts:
+{{- range $vol := $context.pod.pvc }}
+        - name: {{ $vol.name }}
+          mountPath: {{ $vol.mount }}
+  {{- if $vol.subPath }}
+          subPath: {{ $vol.subPath }}
+  {{- end }}
+{{- end }}
+      volumes:
+{{- $seen := dict -}}
+{{- range $vol := $context.pod.pvc }}
+  {{- if not (hasKey $seen $vol.name) }}
+    {{- /* mark as seen */ -}}
+    {{- $_ := set $seen $vol.name true -}}
+
+    {{- if not $vol.target }}
+        - name: {{ $vol.name }}
+          emptyDir: {}
+    {{- else }}
+      {{- $pvcName := include "volumes.pvc.claimName" (list $ $vol.target) }}
+      {{- if $pvcName }}
+
+        {{- /* If a name is defined, we test the target type and provide mount logics for given type */ -}}
+        {{- $mountTarget := index $.Values $vol.target }}
+          {{- if or (not $mountTarget) (eq $mountTarget.kind "pvc")  }}
+        - name: {{ $vol.name }}
+          persistentVolumeClaim: 
+            claimName: {{ $pvcName }}
+          {{- else if eq $mountTarget.kind "configmap" }}
+        - name: {{ $vol.name }}
+          configMap:
+            name: {{ $pvcName }}
+          {{- else }}
+            {{- fail (printf "Service '%s' defines a mount target '%s', but the target has invalid kind: '%s'" $contextKey $vol.target $mountTarget.kind) }}
+          {{- end }}
+
+      {{- end }}
+    {{- end }}
+  {{- end }}
+{{- end }}{{- /*end range*/ -}}
+{{- end }}{{- /*end if pvc */ -}}
+{{- end }}{{- /*end test kind*/ -}}
+{{- end }}{{- /*end if kind*/ -}}
+{{- end }}

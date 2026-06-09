@@ -1,0 +1,261 @@
+# Platform Deployment without Keycloak
+# specifics: Keycloak service URL references are replaced by hardcored URLs
+#            For simplicity, there is just ONE CLIENT_ID and audience=CLIENT_ID
+
+
+# Note: this deployment requires cluster DNS and cloud-native-PG!
+# Read through this file and modify values, especially:
+# - storage class identifiers
+# - external DNS names of services (check ingress yaml files too)
+# - docker image paths
+# - proxy url
+# There are many cloud-and-namespace-dependent configurations
+# You should run the template with --dry-run and inspect what values
+# must be changed. Typically, check
+# - network policies
+# - ingress settings
+# - database services configuration
+
+# Globals / X-tensions: note: standard x-* notation cannot be used in templates, replaced by camelcase
+xDeployment:
+  persist: min-persist # this scope must be installed first, it defines all services that are to provide persistence
+  core: min-core # this scope must be installed second, it defines all core functionality, namely authentication
+xValidKinds: ["deployment", "pg-database", "pvc", "secret", "ballancer"]
+xCommonStorageClass: &global-storage
+  class: "nfs-csi"
+xEnvGlobal: &global-env
+#  Public cloud does not need proxy
+#  HTTPS_PROXY: http://proxy.ics.muni.cz:3128
+  HTTPS_PROXY:
+xWaitDependencyImage: cerit.io/rationai/production/wait-for-200:v0.0.1
+xNetworkPolicy:
+  enabled: false
+  name: kube-system
+# Values to add to all NO_PROXY resolved by env.noproxy
+xAdditionalNoProxy:
+  - "localhost"
+
+
+wsiPvcClaim:
+  kind: pvc
+  context: persist
+  name: min-wsi-storage-pvc
+  specs:
+    existingClaim: pvc-xopat-demo
+
+wsiService:
+  kind: deployment
+  context: core
+  name: min-wsi-server
+  port: 9801
+  pod:
+    image: cerit.io/rationai/production/wsi-service-auth:v0.0.1
+    imagePullPolicy: Always 
+    replicas: 1
+    targetPort: 8000
+    args:
+      - "--port"
+      - "8000" 
+      - "--host" 
+      - "0.0.0.0" 
+      - "--loop"
+      - "uvloop"
+      - "--http"
+      - "httptools"
+    requests:
+      cpu: 1
+      memory: 1Gi
+    limits:
+      cpu: 1
+      memory: 1Gi
+    pvc:
+    - name: min-wsi-storage-pvc
+      target: wsiPvcClaim
+      mount: /data
+  ingress:
+    domainname: auth-horak.dyn.cloud.e-infra.cz
+    pathprefix: /wsi-server
+  env:
+    <<: *global-env
+    WS_CORS_ALLOW_CREDENTIALS: True
+    WS_CORS_ALLOW_ORIGINS: "[\"*\"]"
+    WS_DEBUG: True
+    WS_DISABLE_OPENAPI: False
+    WS_MAPPER_ADDRESS: http://localhost:8080/slides/{slide_id}/storage
+    WS_LOCAL_MODE: wsi_service.local_mapper_paths:LocalMapper
+    WS_ENABLE_VIEWER_ROUTES: True
+    WS_INACTIVE_HISTO_IMAGE_TIMEOUT_SECONDS: "600"
+    WS_IMAGE_HANDLE_CACHE_SIZE: "50"
+    WS_MAX_RETURNED_REGION_SIZE: "25000000"
+    WS_MAX_THUMBNAIL_SIZE: "500"
+    # Auth (re-uses auth config for WBS)
+    WS_API_V3_INTEGRATION: wsi_service.api.v3.integrations.lsaai:LSAAIIntegration
+    WS_IDP_URL: https://login.aai.lifescience-ri.eu/oidc
+    WS_CLIENT_ID: 6d0281fb-197d-4fe7-bb39-ac3662faf9c0
+    WS_CLIENT_SECRET:
+      function: env.rawSecret
+      args: [xopat-lsaai-wbc-client, password]
+    WS_ORGANIZATION_ID: dummy_org
+    WS_AUDIENCE: 6d0281fb-197d-4fe7-bb39-ac3662faf9c0
+    WS_OPENAPI_TOKEN_URL: https://login.aai.lifescience-ri.eu/oidc/token
+    WS_OPENAPI_AUTH_URL: https://login.aai.lifescience-ri.eu/oidc/authorize
+    WS_REWRITE_URL_IN_WELLKNOWN: https://login.aai.lifescience-ri.eu/oidc
+    WS_REFRESH_INTERVAL: "300"
+    WS_USER_INFO_ENDPOINT: https://login.aai.lifescience-ri.eu/oidc/userinfo
+
+
+xopatViewer:
+  kind: deployment
+  context: core
+  name: xopat-auth
+  port: 9800
+  pod:
+    image: cerit.io/rationai/production/xopat-feature-dev:v0.0.1
+    imagePullPolicy: Always 
+    replicas: 1
+    targetPort: 8000
+    requests:
+      cpu: 0.5
+      memory: 256Mi
+    limits:
+      cpu: 0.5
+      memory: 256Mi
+  ingress:
+    domainname: auth-horak.dyn.cloud.e-infra.cz
+    pathprefix: /xopat
+  env:
+    <<: *global-env
+    XO_URL:
+      function: env.frontendUri
+      args: [xopatViewer, url]
+    XO_OIDC_CLIENT_PASSWORD:
+      function: env.rawSecret
+      args: [xopat-lsaai-wbc-client, password]
+    XOPAT_ENV: >
+      {
+        /********************************************************************
+        * Core viewer configuration, defaults located at 'src/config.json' *
+        *******************************************************************/
+        "core": {
+          "gateway": "../",
+          "active_client": "localhost",
+          "client": {
+            "localhost": {
+              "domain": "<% XO_URL %>",
+              "path": "",
+              "image_group_server": "https://auth-horak.dyn.cloud.e-infra.cz/wsi-server",
+              "image_group_protocol": "`${path}/v3/files/info?paths=${data}`",
+              "image_group_preview": "`${path}/v3/files/thumbnail/max_size/250/250?paths=${data}`",
+              "data_group_server": "https://auth-horak.dyn.cloud.e-infra.cz/wsi-server",
+              "data_group_protocol": "`${path}/v3/files/info?paths=${data.join(\",\")}`",
+              "headers": {},
+              "js_cookie_expire": 365,
+              "js_cookie_path": "/",
+              "js_cookie_same_site": "",
+              "js_cookie_secure": "",
+              "secureMode": false,
+              "supportsPost": false
+            }
+          },
+          /**
+          * The Viewer Default Settings, all overrideable through params configuration.
+          */
+          "setup": {
+            "locale": "en",
+            "customBlending": false,
+            "debugMode": false,
+            "webglDebugMode": false,
+            "scaleBar": true,
+            "statusBar": true,
+            "viewport": null,
+            "activeBackgroundIndex": 0,
+            "activeVisualizationIndex": 0,
+            "grayscale": false,
+            "tileCache": true,
+            "preventNavigationShortcuts": false,
+            "permaLoadPlugins": true,
+            "bypassCookies": false,
+            "theme": "auto",
+            "stackedBackground": false,
+            "maxImageCacheCount": 1200,
+            "webGlPreferredVersion": "2.0",
+            "headers": {},
+            "preferredFormat": "zip",
+            "fetchAsync": false
+          },
+          "openSeadragonPrefix": "https://cdn.jsdelivr.net/npm/openseadragon@4.1.0/build/openseadragon/",
+          "openSeadragon": "openseadragon.min.js"
+        },
+        /*********************************************************************************
+        * Plugins configuration, defaults located at 'plugins/[plugin_id]/include.json' *
+        *********************************************************************************/
+        "plugins": {
+          "gui_annotations": {
+            "permaLoad": false,
+            "server": null,
+            "factories": [
+              "polygon",
+              "rect",
+              "ellipse",
+              "ruler",
+              "text"
+            ],
+            "ioFormat": "native",
+            "modalHistoryWindow": false
+          },
+          "custom-pages": {
+            "enabled": true
+          },
+          "extra-tutorials": {
+            "enabled": true
+          },
+          "histoviso_explain": {
+            "enabled": false
+          },
+          "hotkeys": {
+            "permaLoad": true
+          },
+          "nav-tracker": {
+            "enabled": false
+          },
+          "playground": {
+            "enabled": false
+          },
+          "profiler": {
+            "enabled": false
+          },
+          "recorder": {
+            "enabled": true
+          },
+          "user-session": {
+            "enabled": false
+          }
+        },
+        "modules": {
+          "annotations": {
+            "enabled": false
+          },
+          "empaia-wsi-service": {
+            "permaLoad": true
+          },
+          "colorMaps": {},
+          "fabricjs": {
+            "enabled": false
+          },
+          "oidc-client-ts": {
+            "permaLoad": true,
+            //Event (login) priority
+            "eventBeforeOpenPriority": 0,
+            //Forces auth token (overwrites) if true
+            "forceUseToken": false,
+            //OIDC configuration, see https://authts.github.io/oidc-client-ts/classes/UserManagerSettingsStore.html,
+            "oidc": {
+              "authority": "https://login.aai.lifescience-ri.eu/oidc",
+              "client_id": "6d0281fb-197d-4fe7-bb39-ac3662faf9c0",
+              "client_secret": "<% XO_OIDC_CLIENT_PASSWORD %>",
+              "scope": "openid offline_access profile eduperson_entitlement",
+            },
+            "enabled": true
+          }
+        }
+      }

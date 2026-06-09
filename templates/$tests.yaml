@@ -1,0 +1,13 @@
+{{- /* Testing the preconditions for 'helm install' */}}
+{{- $allowedReleases := list }}
+{{- if kindIs "map" .Values.xDeployment }}
+  {{- range $key, $val := .Values.xDeployment }}
+    {{- $allowedReleases = append $allowedReleases $val }}
+  {{- end }}
+{{- else }}
+  {{- fail "Incorrect values.yaml xDeployment: must be a map!"}}
+{{- end }}
+
+{{- if not (has .Release.Name $allowedReleases) }}
+  {{- fail (printf "Helm release name is allowed only for one of predefined: %s is not <one of %s>!" .Release.Name $allowedReleases)}}
+{{- end }}

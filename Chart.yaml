@@ -1,0 +1,10 @@
+apiVersion: v1
+name: production
+version: 0.1.0
+appVersion: '0.1'
+description: Rationai WSI Architecture based on Empaia
+home: https://cerit.io
+maintainers:
+- name: CERIT-SC
+  email: root@cerit-sc.cz
+engine: gotpl

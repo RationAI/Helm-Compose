@@ -1,0 +1,241 @@
+{{- $ := . }}
+{{- range $contextKey, $context := .Values }}
+{{- $kind := include "namespace.validNamespaceKind" (list $ $contextKey) | trim }}
+{{- if $kind }}
+{{- $contextNamespace := include "namespace.resolve" (list $ "YAML template: ray" $contextKey) }}
+{{- if and $contextNamespace (eq $kind "ray")}}
+
+{{- $defaultUser := default 1000 $.Values.xGlobalUser }}
+{{- $defaultGroup := default 1000 $.Values.xGlobalGroup }}
+{{- $defaultFsGroup := default 1002 $.Values.xGlobalFsGroup }}
+
+apiVersion: ray.io/v1
+kind: RayService
+metadata:
+  name: {{ $contextNamespace }}
+spec:
+  serveConfigV2: {{ $context.serveConfigV2 | toYaml | indent 2 }}
+
+  rayClusterConfig:
+    rayVersion: {{ default "2.24.0" $context.rayVersion }}
+    headGroupSpec:
+      rayStartParams:
+{{- if hasKey $context.head "rayStartParams" }}
+{{ toYaml $context.head.rayStartParams | indent 8 }}
+{{- else }}
+  {{- if and $context.head.limits $context.head.requests }}
+        num-cpus: {{ $context.head.limits.cpu | default "1" | quote }}
+  {{- else }}
+        num-cpus: "1"
+  {{- end }}
+{{- end }}
+        dashboard-host: "0.0.0.0"
+      template:
+        spec:
+          containers:
+            - name: {{ $contextNamespace }}-ray-head
+              image: {{ $context.image }}
+              imagePullPolicy: {{ default "Always" $context.imagePullPolicy }}
+              securityContext:
+                allowPrivilegeEscalation: false
+                capabilities:
+                  drop: ["ALL"]
+                runAsNonRoot: true
+                seccompProfile:
+                  type: "RuntimeDefault"
+{{- if and $context.head.limits $context.head.requests }}
+              resources:
+                limits:
+                  cpu: {{ $context.head.limits.cpu | default 1 }}
+                  memory: {{ $context.head.limits.memory | default "1Gi" }}
+                requests:
+                  cpu: {{ $context.head.requests.cpu | default 1 }}
+                  memory: {{ $context.head.requests.memory | default "1Gi" }}
+{{- end }}{{/* end if context head resources */}}
+{{- if $context.env }}
+              env:
+  {{- range $key, $val := $context.env }}
+    {{- if and $val (kindIs "map" $val) }}
+      {{- $helper := index $val "function" }}
+      {{- if not (kindIs "string" $helper) }}
+        {{- fail (printf "Invalid env %s! Does not specify function name, but is an object" $key) }}
+      {{- end -}}
+      {{- $args := index $val "args" }}
+      {{- if not $args }}
+        {{- $args = list }}
+      {{- end }}
+      {{- $args = prepend $args $ }}
+                - name: {{ $key }}
+      {{ include $helper $args | indent 16 }}
+    {{- else }}
+                - name: {{ $key }}
+                  value: {{ $val | quote }}
+    {{- end }}{{/* end if env key-val mapping */}}
+  {{- end }}{{/* end range env */}}
+{{- end }}{{/* end if context env */}}
+              ports:
+                - containerPort: 6379
+                  name: gcs-server
+                - containerPort: 8265 # Ray dashboard
+                  name: dashboard
+                - containerPort: 10001
+                  name: client
+                - containerPort: 8000
+                  name: serve
+{{- if $context.head.pvc }}
+              volumeMounts:
+  {{- range $vol := $context.head.pvc }}
+                - name: {{ $vol.name }}
+                  mountPath: {{ $vol.mount }}
+    {{- if $vol.subPath }}
+                  subPath: {{ $vol.subPath }}
+    {{- end }}{{/* end if vol.subPath */}}
+  {{- end }}{{/* end range vol */}}
+{{- end }}{{/* end context head pvc */}}
+
+{{- if $context.head.pvc }}
+          volumes:
+  {{- range $vol := $context.head.pvc }}
+    {{- if not $vol.target }}
+              - name: {{ $vol.name }}
+                emptyDir: {}
+    {{- else }}
+      {{- $pvcName := include "volumes.pvc.claimName" (list $ $vol.target) }}
+      {{- if $pvcName }}
+
+        {{- /* If a name is defined, we test the target type and provide mount logics for given type */ -}}
+        {{- $mountTarget := index $.Values $vol.target }}
+        {{- if or (not $mountTarget) (eq $mountTarget.kind "pvc")  }}
+            - name: {{ $vol.name }}
+              persistentVolumeClaim:
+                claimName: {{ $pvcName }}
+        {{- else if eq $mountTarget.kind "configmap" }}
+            - name: {{ $vol.name }}
+              configMap:
+                name: {{ $pvcName }}
+        {{- else }}
+          {{- fail (printf "Ray head '%s' defines a mount target '%s', but the target has invalid kind: '%s'" $contextKey $vol.target $mountTarget.kind) }}
+        {{- end }}{{/* end if mountTarget.kind */}}
+      {{- end }}{{/* end if pvcName */}}
+    {{- end }}{{/* end if vol.target */}}
+  {{- end }}{{/*end range volumes*/}}
+{{- end }}{{/*end if pvc*/}}
+
+    workerGroupSpecs:
+{{- range $worker := $context.workers }}
+      - groupName: {{ $contextNamespace }}-{{ $worker.name }}
+        {{ $replicas := $worker.replicas }}
+        {{- if and (kindIs "string" $worker.replicas) (eq $worker.replicas "auto") -}}
+          {{ $replicas = default 1 $worker.autoscaling_config.min_replicas | int }}
+        {{- end }}
+        # replicas:
+        # - if user sets replicas: "auto" → use autoscaling_config.min_replicas or 1
+        # - else emit the numeric value as-is
+        replicas: {{ $replicas }}
+{{- if $worker.autoscaling_config }}
+        # RayCluster autoscaling bounds
+        minReplicas: {{ default (default 1 $worker.replicas) $worker.autoscaling_config.min_replicas | int }}
+        maxReplicas: {{ $worker.autoscaling_config.max_replicas | int }}
+{{- end }}
+        # NOTE: max_ongoing_requests / target_ongoing_requests are Serve-level
+        # knobs. They are not RayCluster fields, so we *don't* emit them here.
+        rayStartParams:
+{{- if hasKey $worker "rayStartParams" }}
+{{ toYaml $worker.rayStartParams | indent 10 }}
+{{- else }}
+  {{- if and (hasKey $worker "resources") (hasKey $worker.resources "limits") (hasKey $worker.resources.limits "cpu") }}
+          num-cpus: "{{ $worker.resources.limits.cpu }}"
+  {{- else }}
+          num-cpus: "1"
+  {{- end }}
+{{- end }}
+        template:
+          spec:
+            containers:
+              - name: {{ $contextNamespace }}-{{ $worker.name }}-pod
+                image: {{ $context.image }}
+                imagePullPolicy: {{ default "Always" $context.imagePullPolicy }}
+                securityContext:
+                  allowPrivilegeEscalation: false
+                  capabilities:
+                    drop: ["ALL"]
+                  runAsNonRoot: true
+                  seccompProfile:
+                    type: RuntimeDefault
+                lifecycle:
+                  preStop:
+                    exec:
+                      command: ["/bin/sh", "-c", "ray stop"]
+  {{- if $context.env }}
+                env:
+    {{- range $key, $val := $context.env }}
+      {{- if and $val (kindIs "map" $val) }}
+        {{- $helper := index $val "function" }}
+        {{- if not (kindIs "string" $helper) }}
+          {{- fail (printf "Invalid env %s! Does not specify function name, but is an object" $key) }}
+        {{- end -}}
+        {{- $args := index $val "args" }}
+        {{- if not $args }}
+          {{- $args = list }}
+        {{- end }}
+        {{- $args = prepend $args $ }}
+                - name: {{ $key }}
+        {{ include $helper $args | indent 18 }}
+      {{- else }}
+                - name: {{ $key }}
+                  value: {{ $val | quote }}
+      {{- end }}{{/* end if env key-val mapping */}}
+    {{- end }}{{/* end range env */}}
+  {{- end }}{{/* end if context env */}}
+  {{- if hasKey $worker "resources" }}
+                resources:
+    {{- if hasKey $worker.resources "requests" }}
+                  requests:
+                    cpu: {{ $worker.resources.requests.cpu | default 1 }}
+                    memory: {{ $worker.resources.requests.memory | default "1Gi" }}
+    {{- end }}{{/* end if requests */}}
+    {{- if hasKey $worker.resources "limits" }}
+                  limits:
+                    cpu: {{ $worker.resources.limits.cpu | default 1 }}
+                    memory: {{ $worker.resources.limits.memory | default "1Gi" }}
+    {{- end }}{{/* end if limits */}}
+  {{- end }}{{/* end if resources */}}
+  {{- if $worker.pvc }}
+                volumeMounts:
+    {{- range $vol := $worker.pvc }}
+                  - name: {{ $vol.name }}
+                    mountPath: {{ $vol.mount }}
+      {{- if $vol.subPath }}
+                    subPath: {{ $vol.subPath }}
+      {{- end }}
+    {{- end }}{{/* end range worker.pvc */}}
+            volumes:
+    {{- range $vol := $worker.pvc }}
+      {{- if not $vol.target }}
+              - name: {{ $vol.name }}
+                emptyDir: {}
+      {{- else }}
+        {{- $pvcName := include "volumes.pvc.claimName" (list $ $vol.target) }}
+        {{- if $pvcName }}
+
+          {{- /* If a name is defined, we test the target type and provide mount logics for given type */ -}}
+          {{- $mountTarget := index $.Values $vol.target }}
+          {{- if or (not $mountTarget) (eq $mountTarget.kind "pvc")  }}
+              - name: {{ $vol.name }}
+                persistentVolumeClaim:
+                  claimName: {{ $pvcName }}
+          {{- else if eq $mountTarget.kind "configmap" }}
+              - name: {{ $vol.name }}
+                configMap:
+                  name: {{ $pvcName }}
+          {{- else }}
+            {{- fail (printf "Ray head '%s' defines a mount target '%s', but the target has invalid kind: '%s'" $contextKey $vol.target $mountTarget.kind) }}
+          {{- end }}{{/* end if mountTarget.kind */}}
+        {{- end }}{{/* end if pvcName */}}
+      {{- end }}{{/* end if vol.target */}}
+    {{- end }}{{- /*end range volumes*/ -}}
+  {{- end }}{{- /*end if worker.pvc */ -}}
+{{- end }}{{- /*end range workers */ -}}
+{{- end }}{{- /*end if context namespaces*/ -}}
+{{- end }}{{- /*end if kind */ -}}
+{{- end }}{{- /*end range context */}}

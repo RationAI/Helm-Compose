@@ -1,0 +1,40 @@
+{{- $ := . }}
+{{- range $contextKey, $context := .Values }}
+{{- $kind := include "namespace.validNamespaceKind" (list $ $contextKey) | trim }}
+{{- if $kind }}
+{{- $contextNamespace := include "namespace.resolve" (list $ "YAML template: postgress database" $contextKey) }}
+{{- if and $contextNamespace (eq $kind "pg-database") }}
+---
+apiVersion: postgresql.cnpg.io/v1
+kind: Cluster
+metadata:
+  name: {{ $contextNamespace }}-postgres
+spec:
+  instances: {{ $context.specs.instances }}
+  imageName: {{ $context.specs.image }}
+  primaryUpdateStrategy: unsupervised
+  bootstrap:
+    initdb:
+      database: {{ $context.specs.dbname }}
+      owner: {{ $context.specs.username }}
+  storage:
+    size: {{ $context.specs.storage }}
+    storageClass: {{ $context.specs.class }}
+{{- if and $context.specs.limits $context.specs.requests }}
+  resources:
+    limits:
+      cpu: {{ $context.specs.limits.cpu | default 0.1 }}
+      memory: {{ $context.specs.limits.memory | default "1Gi" }}
+    requests:
+      cpu: {{ $context.specs.requests.cpu | default 0.1 }}
+      memory: {{ $context.specs.requests.memory | default "1Gi" }}
+{{- end }}
+{{- if $context.specs.snapshotClass }}
+  backup:
+    volumeSnapshot:
+      className: {{ $context.specs.snapshotClass }}
+    retentionPolicy: "{{ $context.specs.retentionPolicy | default "30d" }}"
+{{- end }}{{- /*end test snapshotClass existance*/ -}} 
+{{- end }}{{- /*end test kind db*/ -}}
+{{- end }}{{- /*end if kind*/ -}}
+{{- end }}

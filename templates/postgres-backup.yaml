@@ -1,0 +1,20 @@
+{{- $ := . }}
+{{- range $contextKey, $context := .Values }}
+{{- $kind := include "namespace.validNamespaceKind" (list $ $contextKey) | trim }}
+{{- if $kind }}
+{{- $contextNamespace := include "namespace.resolve" (list $ "YAML template: postgress database backups" $contextKey) }}
+{{- if and $contextNamespace (eq $kind "pg-backup") }}
+---
+apiVersion: postgresql.cnpg.io/v1
+kind: ScheduledBackup
+metadata:
+  name: {{ $contextNamespace }}
+spec:
+  method: volumeSnapshot
+  schedule: "{{ $context.specs.backupSchedule }}"
+  backupOwnerReference: owner
+  cluster:
+    name: {{ $context.specs.referencedCluster }}
+{{- end }}{{- /*end test kind db*/ -}}
+{{- end }}{{- /*end if kind*/ -}}
+{{- end }}

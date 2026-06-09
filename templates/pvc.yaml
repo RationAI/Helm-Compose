@@ -1,0 +1,21 @@
+{{- $ := . }}
+{{- range $contextKey, $context := .Values }}
+{{- $kind := include "namespace.validNamespaceKind" (list $ $contextKey) | trim }}
+{{- if $kind }}
+{{- $contextNamespace := include "namespace.resolve" (list $ "YAML template: pvc" $contextKey) }}
+{{- if and $contextNamespace (eq $kind "pvc") (not $context.specs.existingClaim) }}
+---
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: {{ $contextNamespace }}
+spec:
+  accessModes:
+  - ReadWriteMany
+  resources:
+    requests:
+      storage: {{ $context.specs.size }}
+  storageClassName: {{ $context.specs.class }}
+{{- end }}{{- /*end test kind pvc*/ -}}
+{{- end }}{{- /*end if kind*/ -}}
+{{- end }}

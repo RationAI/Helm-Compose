@@ -1,0 +1,18 @@
+{{- $ := . }}
+{{- range $contextKey, $context := .Values }}
+{{- $kind := include "namespace.validNamespaceKind" (list $ $contextKey) | trim }}
+{{- if $kind }}
+{{- $contextNamespace := include "namespace.resolve" (list $ "YAML template: configmap" $contextKey) }}
+{{- if eq $kind "configmap" }}
+
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: {{ $contextNamespace }}
+data:
+  {{ $context.name }}: |
+{{ $context.content | indent 4 }}
+
+{{- end }}{{- /*end test kind service*/ -}}
+{{- end }}{{- /*end if kind*/ -}}
+{{- end }}

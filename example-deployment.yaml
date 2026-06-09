@@ -1,0 +1,1178 @@
+# Platform Deployment without Keycloak
+# specifics: Keycloak service URL references are replaced by hardcored URLs
+#            For simplicity, there is just ONE CLIENT_ID and audience=CLIENT_ID
+
+
+# Note: this deployment requires cluster DNS and cloud-native-PG!
+# Read through this file and modify values, especially:
+# - storage class identifiers
+# - external DNS names of services (check ingress yaml files too)
+# - docker image paths
+# - proxy url
+# There are many cloud-and-namespace-dependent configurations
+# You should run the template with --dry-run and inspect what values
+# must be changed. Typically, check
+# - network policies
+# - ingress settings
+# - database services configuration
+
+# Globals / X-tensions: note: standard x-* notation cannot be used in templates, replaced by camelcase
+xDeployment:
+  persist: prod-persist # this scope must be installed first, it defines all services that are to provide persistence
+  core: prod-core # this scope must be installed second, it defines all core functionality, namely authentication
+  mds: prod-mds # this scope must be installed third, it defines all data-storage service endpoints
+  apps: prod-apps # this scope should be installed once the infrastructure is working, these are user-available apps
+  jobs: prod-jobs
+xValidKinds: ["deployment", "pg-database", "pvc", "secret", "ballancer", "ray"]
+xCommonStorageClass: &global-storage
+  class: "nfs-csi"
+xEnvGlobal: &global-env
+  HTTPS_PROXY: http://proxy.ics.muni.cz:3128
+xWaitDependencyImage: cerit.io/rationai/production/wait-for-200:v0.0.1
+# Network policy works for now only on deployment kinds
+xNetworkPolicy:
+  enabled: false
+  name: kube-system
+xAdditionalNoProxy:
+  - "localhost"
+
+xGlobalUser: 1000    #optionally define global user to run as, overridable, default 1000
+xGlobalGroup: 1000   #optionally define global user to run as, overridable, default 1000
+xGlobalFsGroup: 1002 #optionally define global mount group, overridable, default 1002
+
+# DOCS: Service structure docs
+# Note that services might include additional compulsory fields, this is just the commons. 
+#   Example might be volume mounts, ingress..
+# Note that env variables that should be computed dynamically are not set here, but directly in templates.
+#   Example might be PROXY/NO_PROXY, service API urls, automatically created secrets...
+#
+# myService:                                                           # namespace
+#  kind: kind                                                          # do not mix with kubernetes kind, although it's meaning is similar - which template 
+#                                                                      # to instantiate? list in xValidKinds, 'service' is reserved name
+#  context: context-name                                               # deployment context, must be defined and run as helm install "context" path
+#  name: my-service                                                    # service name which is part of the unique service namespace, name+kind+context must be unique value in given kubernetes namespace
+#  exactName: true|false                                               # if true, the name is used as is, without prefixing with release name - which is a safety measure, use only when necessary e.g. when deploying s3 pvc that requires certain name
+#
+# [kind:=ballancer]
+#  ipv6: 'dual'                                                        # ballancer can specify ipv6 -> 'dual' / 'only' / unset (ipv4 only)                                                
+# 
+# [kind:=deployment|ballancer]                                         # deployment is the default, ballancer is used to expose the service to the outside
+#  port: 8000                                                          # service port available to the cluster, or use ports object for multiple specification, the name is 'http' and is used _for the life probes_ (heatbeat)
+#  ports:                                                              # if port and pod.targetPort is defined, this object is ignored. else, it specifies arbitrary ports to the service, must specify a 'http' port name if life probes are used
+#    <name>:                                                           # define custom name and mapping
+#      port: 
+#      targetPort:
+#  annotations:                                                        # optional annotations to be added to the deployment, generic key: value map
+#    <annotation-key>: <annotation-value>
+#  init:                                                               # init pod specification, optional
+#    image: image
+#    command: 
+#    args: 
+#    env: "inherit"                                                    # env can be either a custom env map (see below), or 'inherit' - in that case the base env will be used
+#    pvc:                                                              # init container can share its ouput via PVC mounted to both init and pod
+#    - name: --pod pvc name--                                          # note that same name MUST EXIST on the pod container! this is why you don't specify target here
+#      mount: /some/path
+#      subPath: child                                                  # optionally, subpath to the mount folder if desired
+#    requests:                                                         # optionally, requested CPU and RAM
+#      cpu: 500m                                                       # number of CPU cores or CPU milis (500m = 0.5 cpu time)
+#      memory: 256Mi                                                   # RAM
+#    limits:                                                           # must be also specified if requests are defined, max consumed resources
+#      cpu: 500m 
+#      memory: 256Mi
+#    user:                                                             # optionally user to run as (id)
+#    group:                                                            # optionally group to run as (id)
+#  pod:                                                                # pod specification / deployment
+#    image: image                                                      # image to use in the pod
+#    image_pull_policy: Always                                         # pull policy, None for local (minikube) deployment   
+#    args:                                                             # optional args for command
+#    command:                                                          # override default command
+#    replicas: 1                                                       # how many pods run
+#    targetPort: 8080                                                  # what port the app listens inside container
+#    requests:                                                         # requests are what the container is guaranteed to get, fast if euqal to limits 
+#      cpu: 500m                                                       # number of CPU cores or CPU milis (500m = 0.5 cpu time)
+#      memory: 256Mi                                                   # RAM
+#    limits:
+#      cpu: 500m 
+#      memory: 256Mi
+#    pvc:                                                              # ask for pvc, must specify according kind=pvc if used  
+#    - name: --pod pvc name--
+#      target: pvcServiceKey                                           # reference to pvc definition, can be false (emptyDir)
+#      mount: /mnt/custom/path
+#      subPath: child                                                  # optionally, subpath to the mount folder if desired
+#    heartbeat: /alive                                                 # liveness and readiness probe, URL should return 200, always optional
+#                                                                      #   in case heartbeat is a map, it conforms to the syntax of kubernetes liveness and readiness objects 
+#                                                                      #   also for uniformity,  heartbeat can skip definition of timeouts - these are default defined, same as with http probe
+#    livenessProbe:                                                    # these probes are ignored if  heartbeat  is set, they follow
+#    readinessProbe:                                                   # the standard kube definition, and they like heartbeat support defaults for timeouts - you don't have to set them
+#    awaitEnv:                                                         # explicitly wait for another service to come online
+#      function: env.serviceUri                                        # either service (needs noproxy) or frontend uri getter
+#      args:
+#      - keycloakService                                               # service to wait for
+#      - health                                                        # service endpoint that returns 200 when live
+#    user:                                                             # optionally user to run as (id)
+#    group:                                                            # optionally group to run as (id)
+#    serviceAccountName: my-account                                    # set default service account name to be used by the pod, required if the pod uses e.g. kubernetes python api etc.
+#  env:                                                                # any env variables the pod might need
+#    MY_ENV: env_value                                                 # supporst either simple constants
+#    RESOLVED_URL: 
+#      function: env.<fnname>
+#      args:
+#      - --first arg, usually service key--
+#      - --see _helpers.tpl if additional args supported/required--    # note that the first argument '.' from docs is automatically provided
+# 
+#  [kind:=deployment]
+#  ingress:
+#    domainname:                                                       # without ingress, frontendUri is not available, compulsory DNS name, must have DNS record if not created automatically
+#    pathprefix: --custom--                                            # optional, if specified, the nginx acts with rewrite rule, 
+#                                                                      # the service exposed MUST KNOW this, default "/", supports string of array of strings
+#    prefixIgnore: true                                                # optional, if set to true, ingress does not strip the prefix - it is 
+#                                                                      # assumed the service handles this prefix itself, default false
+#    exactpath: --custom--                                             # instead of pathprefix, you can specify exact paths to be used, the syntax is the same as above
+#  api:                                                                # defines additional custom service paths for env.serviceUri or env.frontendUri
+#    myApiKey: path/to/url/endpoint            
+#
+# If a service template includes storage definition, we must provide pvc service
+# [kind:=pvc]
+#  ... required three first args see above ...
+#  specs:
+#    <<: *global-storage                                               # for simplicity, copy class name from a global
+#    size: --use if existingClaim not set--
+#    existingClaim: --use if exists--                                  # if specified, pvc is not created but assigned from existing claim name
+#
+# If a service adds database definition, the syntax is:
+# [kind:=pg-database]
+#  specs:
+#    <<: *global-storage                                               # for simplicity, copy class name from a global
+#    image: cerit.io/cloudnative-pg/postgresql:15.0
+#    instances: 1
+#    username: rationai
+#    dbname: idmapper                                                  # ! do not mix with parent name parameter - this is the database name, not the service name
+#    storage: 1Gi
+
+# If you want to create a secret, the syntax is:
+# [kind:=secret]
+#  data:
+#    <name>: <constant>                                                # you can specify a data item by name and constant value
+#    <name>:                                                           # you can specify a data item to be derived by a function
+#      function: <fnname>
+#      args:
+#      - --first arg, usually service key--
+#      - --see _helpers.tpl if additional args supported/required--    # note that the first argument '.' from docs is automatically provided
+#  type: Opaque                                                        # optional type, by default opaque
+
+# If a service adds a configmap resource, the syntax is:
+# [kind:=configmap]                                                    # note that configmap can be for now only mounted as a volume, e.g. you can mount custom content as a volume
+#  name: my-data
+#  content: some-data-content-directly-even-multiline                  # as of now, only plaintext content is supported, no file paths
+
+# Ray service deploys scalable Ray cluster, which must be installed on the cluster first.
+# [kind:=ray]
+#  serveConfigV2: |                                                    # app serve configuration, arbitrary configuration
+#        applications:
+#          - name: ProstateCancer
+#            import_path: app:app
+#            route_prefix: / 
+#  rayVersion: 2.24.0                                                  # optional, default 2.4.0 at the time of writing
+#  imagePullPolicy: Always                                             # optional pull policy
+#  env:                                                                # optional env variables, see other env syntax examples
+#    MY_ENV: ...
+#  image: <image>                                                      # image to use, must be ray image, used both for head and worker nodes
+#  head:
+#    requests:                                                         # optional requests are what the container is guaranteed to get, fast if euqal to limits 
+#      cpu: 500m                                                       # number of CPU cores or CPU milis (500m = 0.5 cpu time)
+#      memory: 256Mi                                                   # RAM
+#    limits:                                                           # optional limits
+#      cpu: 500m 
+#      memory: 256Mi
+#    pvc:                                                              # ask for pvc, must specify according kind=pvc if used  
+#    - name: --pod pvc name--                                          # does not have to be unique, but must resolve to the same target if not unique name
+#      target: pvcServiceKey                                           # reference to pvc definition, can be false (emptyDir)
+#      mount: /mnt/custom/path
+#      subPath: child                                                  # optionally, subpath to the mount folder if desired
+# workers:                                                             # worker groups, create one container per group
+#   - name: <worker-name>                                              # name of the worker group the the container in the group
+#     replicas: 1                                                      # worker group size
+#      ... same options as above with mounting and requests/limits
+
+
+# DOCS: Service names
+# service names are generated from the release and service name parts.
+# if you need to reference another kind (secret / service), use template functions 
+# (see examples in the deployment below). In rare cases (e.g. manually created services),
+# names are constant. For that usecase, some methods (env.rawSecret) accept also constant name.
+
+
+# DOCS: ENV variables
+# Computable env variables should be derived using env.<function-name>:
+#    function: env.serviceUri
+#    args: [args, depend, on, function] # note: all functions require as a first argument the globals object, which is supplied automatically
+# You can find available functions in the helpers file. This is valid syntax only for env block and although
+# you can call this way any function, only env.<> ones return a correct yaml for env definition.
+# If something should be set to all pods, simply define env in xEnvGlobal object.
+# Available env functions: 'env.serviceUri', 'env.frontendUri', 'env.noproxy', 'env.secret', 'env.rawSecret', 'env.postgress.secret', 'env.postgress.host', 'env.namedPort', 'env.globals'
+# Note that each function has its own array of args ( usage ).
+#   e.g.     XO_OIDC_CLIENT_PASSWORD:
+#              function: env.rawSecret
+#              args: [wbc_client, password]  # get secret name and key
+# Another example: to get a service port (how the service is visible from cloud):
+#   e.g.     MY_SERVICE_PORT:
+#              function: env.namedPort
+#              args: [serviceNameKey, "http", "service"]
+# where the second argument specifies a name of the port (in case multiple are defined as an array).
+# when the named port array (ports:) is not used, the name is ignored
+
+
+# DOCS: Running a pod
+# A pod should be run via a shell script that accepts argumens. The shell script should perform necessary initialization
+# and once ready, run a service server (e.g. uvicorn) without arguments - these should be sent from values.yaml (args).
+# Optionally, the entrypoint can be overridden by 'command' spec, but a default entrypoint should be defined for all images.
+
+#######################################
+# SERVICE DEFINITIONS - CORE + PERSIST
+#######################################
+
+workbenchService:
+  kind: deployment
+  context: core
+  name: workbench
+  port: 10001
+  pod:
+    image: cerit.io/rationai/production/workbench-service:v0.11.10
+    imagePullPolicy: Always 
+    replicas: 1
+    targetPort: 8000
+    args:
+    - "--port"
+    - "8000" 
+    - "--host" 
+    - "0.0.0.0" 
+    - "--workers"
+    - "2"
+    requests:
+      cpu: 500m
+      memory: 256Mi
+    limits:
+      cpu: 500m
+      memory: 256Mi
+    pvc: 
+    - name: workbench-pvc
+      target: workbenchPVC
+      mount: /opt/app/bin
+    heartbeat: /alive
+  ingress:
+    domainname: workbench-horak.dyn.cloud.e-infra.cz
+    pathprefix: /
+  env:
+    <<: *global-env
+    NO_PROXY:
+      function: env.noproxy
+      args: [idMapperService, aaaService, marketplace, medicalDataService]
+    WBS_IDP_URL: https://login.aai.lifescience-ri.eu/oidc
+    WBS_OPENAPI_TOKEN_URL: https://login.aai.lifescience-ri.eu/oidc/token
+    WBS_OPENAPI_AUTH_URL: https://login.aai.lifescience-ri.eu/oidc/authorize
+    WBS_ID_MAPPER_URL:
+      function: env.serviceUri
+      args: [idMapperService, url]
+    WBS_AAA_SERVICE_URL:
+      function: env.serviceUri
+      args: [aaaService, url]
+    WBS_FRONTEND_CSP_URL:
+      function: env.frontendUri
+      args: [workbenchService, url]
+    WBS_MARKETPLACE_SERVICE_URL:
+      function: env.serviceUri
+      args: [marketplace, url]
+    WBS_MEDICAL_DATA_SERVICE_URL:
+      function: env.serviceUri
+      args: [medicalDataService, url]        
+    WBS_CONNECTION_TIMEOUT: 300
+    WBS_CONNECTION_CHUNKSIZE: 1024000
+    WBS_AAA_SERVICE_API_VERSION: "v2"
+    # WBS_JOB_EXECUTION_SERVICE_URL: http://job-execution-service:8000
+    WBS_DEBUG: 'true'
+    WBS_DISABLE_DB_MIGRATIONS: 'false'
+    WBS_API_V2_INTEGRATION: workbench_service.api.v2.integrations.rationai:Forbidden
+    WBS_API_V3_INTEGRATION: workbench_service.api.v3.integrations.rationai:RationApiIntegration
+    WBS_AUDIENCE: a7bc1507-7f0c-4a4a-b034-b4f0ac7b9d081
+    WBS_TOKEN_URL_PATH: /protocol/openid-connect/token
+    WBS_CLIENT_ID: 16bff6e9-5aae-4297-a424-48b5e21ee836
+    WBS_CLIENT_SECRET: 3d578bfe-8e75-4cd8-a278-cf5b2eb20acc3d67d1fc-559c-455b-b942-c3d90022af51 #todo how to deal with secrets? maybe different block env secrets
+    WBS_ORGANIZATION_ID: rationai.muni.cz
+    WBS_CORS_ALLOW_ORIGINS: '["*"]'
+    WBS_APP_UI_FRAME_ANCESTORS: "*"
+workbenchPVC:
+  kind: pvc
+  context: persist
+  name: workbench-pvc
+  specs:
+    <<: *global-storage
+    size: 32Mi
+
+workbenchDaemon:
+  kind: deployment
+  context: core
+  name: workbench-daemon
+  port: 11568 #we could allow not specifying port at all, since daemon does not support access
+  pod:
+    image: cerit.io/rationai/production/workbench-service:v0.0.4
+    imagePullPolicy: Always 
+    replicas: 1
+    targetPort: 8000
+    command:
+    - wbd
+    requests:
+      cpu: 500m
+      memory: 256Mi
+    limits:
+      cpu: 500m
+      memory: 256Mi
+    awaitEnv:
+      function: env.serviceUri
+      args: [medicalDataService, health]
+  env:
+    <<: *global-env
+    NO_PROXY:
+      function: env.noproxy
+      args: [medicalDataService, marketplace, appService] #jobExecutionService
+    WBS_IDP_URL: https://login.aai.lifescience-ri.eu/oidc
+    WBS_MARKETPLACE_SERVICE_URL:
+      function: env.serviceUri
+      args: [marketplace, url]
+    WBS_MEDICAL_DATA_SERVICE_URL:
+      function: env.serviceUri
+      args: [medicalDataService, url]
+    WBS_APP_SERVICE_URL:
+      function: env.serviceUri
+      args: [appService, url]
+    # WBS_JOB_EXECUTION_SERVICE_URL: http://job-execution-service:8000
+    WBS_DEBUG: 'true'
+    WBS_CLIENT_ID: 16bff6e9-5aae-4297-a424-48b5e21ee836
+    WBS_CLIENT_SECRET: 3d578bfe-8e75-4cd8-a278-cf5b2eb20acc3d67d1fc-559c-455b-b942-c3d90022af51 #todo how to deal with secrets? maybe different block env secrets
+    WBS_ORGANIZATION_ID: rationai.muni.cz
+
+
+appService:
+  kind: deployment
+  context: core
+  name: jobapi
+  port: 10009
+  pod:
+    image: registry.gitlab.com/empaia/services/app-service:0.8.0
+    imagePullPolicy: Always 
+    replicas: 1
+    targetPort: 8000
+    args:
+      - "--port"
+      - "8000" 
+      - "--host" 
+      - "0.0.0.0"
+    requests:
+      cpu: 500m
+      memory: 256Mi
+    limits:
+      cpu: 500m
+      memory: 256Mi
+  ingress:
+    domainname: workbench-horak.dyn.cloud.e-infra.cz
+    pathprefix: /jobapi
+  env:
+    <<: *global-env
+    NO_PROXY:
+      function: env.noproxy
+      args: [medicalDataService, marketplace]
+    AS_IDP_URL: https://login.aai.lifescience-ri.eu/oidc
+    AS_MPS_URL:
+      function: env.serviceUri
+      args: [marketplace, url]
+    AS_MDS_URL:
+      function: env.serviceUri
+      args: [medicalDataService, url] 
+    AS_ENABLE_TOKEN_VERIFICATION: "true"
+    MODELS_DISABLE_POST_VALIDATION: "True"
+    AS_ROOT_PATH: "jobapi"
+    AS_MPS_USE_V1_ROUTES: "" 
+    AS_CLIENT_ID: 16bff6e9-5aae-4297-a424-48b5e21ee836
+    AS_CLIENT_SECRET: 3d578bfe-8e75-4cd8-a278-cf5b2eb20acc3d67d1fc-559c-455b-b942-c3d90022af51 #todo how to deal with secrets? maybe different block env secrets
+    AS_ORGANIZATION_ID: rationai.muni.cz
+
+
+idMapperService:
+  kind: deployment
+  context: core
+  name: id-mapper
+  port: 10007
+  pod:
+    image: cerit.io/rationai/production/id-mapper-service:v0.0.1
+    imagePullPolicy: Always 
+    replicas: 1
+    targetPort: 8080
+    args:
+      - "--port"
+      - "8080" 
+      - "--host" 
+      - "0.0.0.0" 
+      - "--workers"
+      - "2"
+    requests:
+      cpu: 500m
+      memory: 128Mi
+    limits:
+      cpu: 500m
+      memory: 128Mi
+    heartbeat: /alive
+  ingress:
+    domainname: workbench-horak.dyn.cloud.e-infra.cz
+    pathprefix: /mapper
+  env:
+    <<: *global-env
+    IDM_IDP_URL: https://login.aai.lifescience-ri.eu/oidc
+    IDM_OPENAPI_TOKEN_URL: https://login.aai.lifescience-ri.eu/oidc/token
+    WBS_OPENAPI_AUTH_URL: https://login.aai.lifescience-ri.eu/oidc/authorize
+    WBS_ID_MAPPER_URL:
+      function: env.serviceUri
+      args: [idMapperService, url] 
+    WBS_AAA_SERVICE_URL:
+      function: env.serviceUri
+      args: [aaaService, url]
+    IDM_DB: idmapper
+    IDM_DB_USERNAME: rationai
+    IDM_DB_PORT: "5432"
+    IDM_DB_HOST:
+      function: env.postgress.host
+      args:
+      - idMapperDB
+    IDM_DB_PASSWORD:
+      function: env.postgress.secret
+      args:
+      - idMapperDB
+    IDM_DEBUG: "True"
+    IDM_DISABLE_DB_MIGRATIONS: "False"
+    IDM_ROOT_PATH: /mapper
+    IDM_CORS_ALLOW_ORIGINS: '["*"]'
+    IDM_API_V1_INTEGRATION: id_mapper_service.api.v1.integrations.empaia:EmpaiaApiIntegration
+    IDM_TOKEN_URL_PATH: /protocol/openid-connect/token
+    IDM_AUDIENCE: a7bc1507-7f0c-4a4a-b034-b4f0ac7b9d081
+idMapperDB:
+  kind: pg-database
+  context: persist
+  name: id-mapper
+  specs:
+    <<: *global-storage
+    image: cerit.io/cloudnative-pg/postgresql:15.0
+    instances: 1
+    username: rationai
+    dbname: idmapper 
+    storage: 1Gi
+
+aaaService:
+  kind: deployment
+  context: core
+  name: aaa-service
+  port: 10011
+  pod: 
+    image: cerit.io/rationai/production/aaa-service:v0.0.1
+    imagePullPolicy: Always 
+    replicas: 1
+    targetPort: 8000
+    args:
+    - --workers=1
+    - --host=0.0.0.0
+    - --port=8000
+    requests:
+      cpu: 1
+      memory: 256Mi
+    limits:
+      cpu: 1
+      memory: 256Mi
+    heartbeat: /alive
+    pvc: 
+    - name: aaa-pvc
+      target: aaaPVC
+      mount: /data
+  ingress:
+    domainname: auth-horak.dyn.cloud.e-infra.cz
+    pathprefix: /aaa
+  env:
+    <<: *global-env
+    AAAM_DEBUG: "true"
+    AAAM_API_INTEGRATION: aaa_service_mock.api.integrations.disable_auth:DisableAuth
+    AAAM_ROOT_PATH: /aaa
+    AAAM_DISABLE_OPENAPI: "false"
+    AAAM_CORS_ALLOW_CREDENTIALS: "false"
+aaaPVC:
+  kind: pvc
+  context: persist
+  name: aaa-pvc
+  specs:
+    <<: *global-storage
+    size: 32Mi
+
+
+marketplace:
+  kind: deployment
+  context: core
+  name: marketplace
+  port: 10010
+  pod: #todo create custom image
+    image: registry.gitlab.com/empaia/service-mocks/marketplace-service-mock:0.2.7
+    imagePullPolicy: Always 
+    replicas: 1
+    targetPort: 8000
+    args:
+    - uvicorn
+    - --workers=1
+    - --host=0.0.0.0
+    - --port=8000
+    - marketplace_service_mock.app:app
+    requests:
+      cpu: 1
+      memory: 256Mi
+    limits:
+      cpu: 1
+      memory: 256Mi
+    heartbeat: /alive
+    pvc:
+    - name: marketplace-pvc
+      target: marketplacePVC
+      mount: /data
+  ingress:
+    domainname: auth-horak.dyn.cloud.e-infra.cz
+    pathprefix: /marketplace
+  env:
+    <<: *global-env
+    MPSM_DEBUG: false
+    MPSM_CORS_ALLOW_CREDENTIALS: false
+    MPSM_CORS_ALLOW_ORIGINS: '["*"]'
+    MPSM_API_INTEGRATION: marketplace_service_mock.api.integrations.disable_auth:DisableAuth
+    MPSM_ROOT_PATH: /marketplace
+    MPSM_DISABLE_OPENAPI: false
+    MPSM_DISABLE_API_V0: true
+    MPSM_ENABLE_API_V1: true
+marketplacePVC:
+  kind: pvc
+  context: persist
+  name: marketplace-pvc
+  specs:
+    <<: *global-storage
+    size: 32Mi
+
+#######################################
+# SERVICE DEFINITIONS - MDS
+#######################################
+
+sharedDatabase:
+  kind: pg-database
+  context: persist
+  name: idmdb
+  specs:
+    <<: *global-storage
+    image: cerit.io/cloudnative-pg/postgresql:15.0
+    instances: 3
+    username: rationai
+    dbname: idmdb 
+    storage: 2Gi
+
+wsiPvcClaim:
+  kind: pvc
+  context: persist
+  name: wsi-storage-pvc
+  specs:
+    <<: *global-storage
+    size: 512Mi
+
+medicalDataService:
+  kind: deployment
+  context: mds
+  name: medical-data
+  port: 10006
+  pod:
+    image: cerit.io/rationai/production/medical-data-service:v0.9.3
+    imagePullPolicy: Always 
+    replicas: 1
+    targetPort: 5000
+    args:
+    - --workers=2
+    - --host=0.0.0.0
+    - --port=5000
+    requests:
+      cpu: 1
+      memory: 256Mi
+    limits:
+      cpu: 1
+      memory: 256Mi
+    heartbeat: /alive
+  ingress:
+    domainname: mds-horak.dyn.cloud.e-infra.cz
+    pathprefix: false
+  api:
+    health: alive
+  env:
+    <<: *global-env
+    MDS_CONNECTION_CHUNK_SIZE: "1024000"
+    MDS_CONNECTION_TIMEOUT: 300
+    MDS_DEBUG: "True"
+    MDS_CORS_ALLOW_ORIGINS: '["*"]'
+    MDS_API_INTEGRATION: medical_data_service.api.integrations.empaia:EmpaiaApiIntegration
+    MDS_ROOT_PATH: ""
+    MDS_DISABLE_OPENAPI: "False"
+    MDS_TOKEN_URL_PATH: /protocol/openid-connect/token
+    MDS_AUDIENCE: a7bc1507-7f0c-4a4a-b034-b4f0ac7b9d081
+    MODELS_DISABLE_POST_VALIDATION: "True"
+    MDS_CDS_URL:
+      function: env.serviceUri
+      args: [clinicalDataService, url]
+    MDS_WS_URL:
+      function: env.serviceUri
+      args: [wsiService, url]
+    MDS_SMS_URL:
+      function: env.serviceUri
+      args: [storageMapperService, url]
+    MDS_ES_URL:
+      function: env.serviceUri
+      args: [examinationService, url]
+    MDS_JS_URL:
+      function: env.serviceUri
+      args: [jobService, url]
+    MDS_AS_URL:
+      function: env.serviceUri
+      args: [annotationService, url]
+    MDS_IDP_URL: https://login.aai.lifescience-ri.eu/oidc
+    MDS_OPENAPI_TOKEN_URL: https://login.aai.lifescience-ri.eu/oidc/token
+    NO_PROXY:
+      function: env.noproxy
+      args: [clinicalDataService, wsiService, storageMapperService, examinationService, annotationService, jobService]    
+
+
+wsiService:
+  kind: deployment
+  context: mds
+  name: wsi-server
+  port: 11001
+  pod:
+    image: cerit.io/rationai/production/wsi-service-and-plugins:v0.0.1
+    imagePullPolicy: Always 
+    replicas: 1
+    targetPort: 8000
+    args:
+      - "--port"
+      - "8000" 
+      - "--host" 
+      - "0.0.0.0" 
+      - "--loop"
+      - "uvloop"
+      - "--http"
+      - "httptools"
+    requests:
+      cpu: 1
+      memory: 500Mi
+    limits:
+      cpu: 1
+      memory: 500Mi
+    pvc:
+    - name: wsi-storage-pvc
+      target: wsiPvcClaim
+      mount: /data
+    heartbeat: /alive
+    awaitEnv:
+      function: env.serviceUri
+      args:
+      - storageMapperService
+      - health
+  ingress:
+    domainname: mds-horak.dyn.cloud.e-infra.cz
+    pathprefix: /wsi-server
+  env:
+    <<: *global-env
+    WS_DISABLE_OPENAPI: "False"
+    WS_ISYNTAX_PORT: 5556
+    WS_DEBUG: "False"
+    WS_DATA_DIR: /data
+    WS_LOCAL_MODE: "False"
+    WS_MAX_RETURNED_REGION_SIZE: "25000000"
+    WS_ROOT_PATH: /wsi-server
+    WS_INACTIVE_HISTO_IMAGE_TIMEOUT_SECONDS: 600
+    WS_PLUGIN_PRIORITY_ISYNTAX: -1
+    WS_PLUGIN_PRIORITY_MIRAX: -1
+    NO_PROXY:
+      function: env.noproxy
+      args: [storageMapperService]
+    WS_MAPPER_ADDRESS:
+      function: env.serviceUri
+      args: [storageMapperService, slides]   
+  api:
+    health: alive
+
+storageMapperService:
+  kind: deployment
+  context: mds
+  name: storage-mapper
+  port: 11002
+  pod:
+    image: cerit.io/rationai/production/storage-mapper-service:v0.0.1
+    imagePullPolicy: Always 
+    replicas: 1
+    targetPort: 8000
+    args:
+      - "--port"
+      - "8000" 
+      - "--host" 
+      - "0.0.0.0"
+    requests:
+      cpu: 0.5
+      memory: 256Mi
+    limits:
+      cpu: 0.5
+      memory: 256Mi
+    heartbeat: /alive
+  env:
+    <<: *global-env
+    SM_DB: idmdb
+    SM_DB_USERNAME: rationai
+    SM_DB_PORT: "5432"
+    SM_DB_HOST:
+      function: env.postgress.host
+      args:
+      - sharedDatabase   
+    SM_DB_PASSWORD:
+      function: env.postgress.secret
+      args:
+      - sharedDatabase
+  api:
+    slides: v1/slides/{slide_id}
+    health: alive
+
+uploadService:
+  kind: deployment
+  context: mds
+  name: uploader
+  port: 10005
+  pod:
+    image: registry.gitlab.com/empaia/services/loadtus-service:0.1.34
+    imagePullPolicy: Always 
+    replicas: 1
+    targetPort: 8006
+    args:
+    - uvicorn
+    - loadtus_service.main:app
+    - --port=8006
+    - --host=0.0.0.0
+    requests:
+      cpu: 0.5
+      memory: 256Mi
+    limits:
+      cpu: 0.5
+      memory: 256Mi
+    pvc:
+    - name: wsi-storage-pvc
+      target: wsiPvcClaim
+      mount: /home/appuser/files
+    - name: wsi-upload-pvc
+      target: wsiUploadPvc
+      mount:  /home/appuser/info_files
+    heartbeat: /alive
+  ingress:
+    domainname: mds-horak.dyn.cloud.e-infra.cz
+    pathprefix: /upload
+  env:
+    <<: *global-env
+    LS_HOST:
+      function: env.frontendUri
+      args: [uploadService, url] 
+    LS_DATA_DIR: /home/appuser/files/
+    LS_REQUIRE_FILE_NAME_META_DATA: "True"
+    LS_REQUIRE_ID_META_DATA: "True"
+    LS_INFO_DIR: /home/appuser/info_files/
+    LS_ROOT_PATH: /upload
+    LS_CORS_ALLOW_ORIGINS: '["*"]'
+    LS_API_INTEGRATION: loadtus_service.api.v1.integrations.empaia:EmpaiaApiIntegration
+    LS_AUDIENCE: a7bc1507-7f0c-4a4a-b034-b4f0ac7b9d081
+    LS_IDP_URL: https://login.aai.lifescience-ri.eu/oidc
+    LS_REWRITE_URL_IN_WELLKNOWN: https://login.aai.lifescience-ri.eu/oidc
+wsiUploadPvc:
+  kind: pvc
+  context: persist
+  name: wsi-upload-pvc
+  specs:
+    <<: *global-storage
+    size: 512Mi
+
+
+annotationService:
+  kind: deployment
+  context: mds
+  name: sdb-annotation
+  port: 11003
+  pod:
+    image: cerit.io/rationai/production/annotation-service:v0.0.1
+    imagePullPolicy: Always 
+    replicas: 1
+    targetPort: 8000
+    args:
+    - --host=0.0.0.0
+    - --workers=4
+    - --port=8000
+    requests:
+      cpu: 1
+      memory: 256Mi
+    limits:
+      cpu: 1
+      memory: 256Mi
+    heartbeat: /alive
+  env:
+    <<: *global-env
+    ANNOT_ROOT_PATH: /
+    ANNOT_API_V1_INTEGRATION: annotation_service.api.v1.integrations.disable_auth:DisableAuth
+    ANNOT_API_V3_INTEGRATION: annotation_service.api.v3.integrations.disable_auth:DisableAuth
+    ANNOT_ENABLE_TIMING: "true"
+    PYTHONUNBUFFERED: 1
+    ANNOT_DB: idmdb
+    ANNOT_DB_USERNAME: rationai
+    ANNOT_DB_PORT: "5432"
+    ANNOT_DB_HOST:
+      function: env.postgress.host
+      args:
+      - sharedDatabase   
+    ANNOT_DB_PASSWORD:
+      function: env.postgress.secret
+      args:
+      - sharedDatabase
+
+clinicalDataService:
+  kind: deployment
+  context: mds
+  name: sdb-clinical
+  port: 11004
+  pod:
+    image: cerit.io/rationai/production/clinical-data-service:v0.4.10
+    imagePullPolicy: Always 
+    replicas: 1
+    targetPort: 8000
+    args:
+    - --host=0.0.0.0
+    - --port=8000
+    requests:
+      cpu: 0.5
+      memory: 256Mi
+    limits:
+      cpu: 0.5
+      memory: 256Mi
+    heartbeat: /alive
+  env:
+    <<: *global-env
+    CDS_DB: idmdb
+    CDS_DB_USERNAME: rationai
+    CDS_DB_PORT: "5432"
+    CDS_DB_HOST:
+      function: env.postgress.host
+      args:
+      - sharedDatabase   
+    CDS_DB_PASSWORD:
+      function: env.postgress.secret
+      args:
+      - sharedDatabase
+
+examinationService:
+  kind: deployment
+  context: mds
+  name: sdb-examination
+  port: 11005
+  pod:
+    image: cerit.io/rationai/production/examination-service:v0.0.1
+    imagePullPolicy: Always 
+    replicas: 1
+    targetPort: 8000
+    args:
+    - --host=0.0.0.0
+    - --port=8000
+    requests:
+      cpu: 0.5
+      memory: 256Mi
+    limits:
+      cpu: 0.5
+      memory: 256Mi
+    pvc: 
+    - name: examination-pvc
+      target: examinationPvc
+      mount: /opt/app/bin
+    heartbeat: /alive
+  env:
+    <<: *global-env
+    ES_API_V1_INTEGRATION: examination_service.api.v1.integrations.disable_auth:DisableAuth
+    PYTHONUNBUFFERED: 1
+    ES_DB: idmdb
+    ES_DB_USERNAME: rationai
+    ES_DB_PORT: "5432"
+    ES_DB_HOST:
+      function: env.postgress.host
+      args:
+      - sharedDatabase   
+    ES_DB_PASSWORD:
+      function: env.postgress.secret
+      args:
+      - sharedDatabase
+examinationPvc:
+  kind: pvc
+  context: persist
+  name: examination-pvc
+  specs:
+    <<: *global-storage
+    size: 32Mi
+
+jobService:
+  kind: deployment
+  context: mds
+  name: sdb-job
+  port: 11006
+  pod:
+    image: registry.gitlab.com/empaia/services/job-service:0.8.5
+    imagePullPolicy: Always 
+    replicas: 1
+    targetPort: 8000
+    args:
+    - run.sh
+    - --host=0.0.0.0
+    - --port=8000
+    requests:
+      cpu: 0.5
+      memory: 256Mi
+    limits:
+      cpu: 0.5
+      memory: 256Mi
+    pvc: 
+    - name: jobs-pvc
+      target: jobsPvc
+      mount: /app/rsa
+    heartbeat: /alive
+  env:
+    <<: *global-env
+    PYTHONUNBUFFERED: 1
+    JS_ROOT_PATH: /
+    JS_RSA_KEYS_DIRECTORY: /app/rsa
+    JS_DB: idmdb
+    JS_DB_USERNAME: rationai
+    JS_DB_PORT: "5432"
+    JS_DB_HOST:
+      function: env.postgress.host
+      args:
+      - sharedDatabase   
+    JS_DB_PASSWORD:
+      function: env.postgress.secret
+      args:
+      - sharedDatabase
+    JS_ANNOT_URL:
+      function: env.serviceUri
+      args: [annotationService, url]
+    NO_PROXY:
+      function: env.noproxy
+      args: [annotationService]
+jobsPvc:
+  kind: pvc
+  context: persist
+  name: jobs-pvc
+  specs:
+    <<: *global-storage
+    size: 32Mi
+
+
+uploadClient:
+  kind: deployment
+  context: apps
+  name: ups
+  port: 11111
+  pod:
+    image: cerit.io/rationai/test/upload-client:v0.0.1
+    imagePullPolicy: Always 
+    replicas: 1
+    targetPort: 80
+    requests:
+      cpu: 1
+      memory: 1Gi
+    limits:
+      cpu: 1
+      memory: 1Gi
+  ingress:
+    domainname: upload-horak.dyn.cloud.e-infra.cz
+    pathprefix: /
+  env:
+    <<: *global-env
+    MDS_URL: 
+      function: env.frontendUri
+      args: [medicalDataService, url]
+    US_URL:
+      function: env.frontendUri
+      args: [uploadService, url]
+    IDM_URL:
+      function: env.frontendUri
+      args: [idMapperService, url]
+    MPS_URL:
+      function: env.frontendUri
+      args: [marketplace, url]
+    CLIENT_ID: a7bc1507-7f0c-4a4a-b034-b4f0ac7b9d081
+    AUTH_URL: https://login.aai.lifescience-ri.eu/oidc
+
+viewerClient:
+  kind: deployment
+  context: apps
+  name: viewer-client
+  port: 11112
+  pod: 
+    image: "cerit.io/rationai/test/client-app-ui:v0.0.1"
+    imagePullPolicy: Always 
+    replicas: 1
+    targetPort: 80
+    requests:
+      cpu: 1
+      memory: 1Gi
+    limits:
+      cpu: 1
+      memory: 1Gi
+  env:
+    <<: *global-env
+
+workbenchClient:
+  kind: deployment
+  context: apps
+  name: workbench-client
+  port: 10057
+  pod: 
+    image: "cerit.io/rationai/test/workbench-client:v0.0.1"
+    imagePullPolicy: Always 
+    replicas: 1
+    targetPort: 80
+    requests:
+      cpu: 1
+      memory: 1Gi
+    limits:
+      cpu: 1
+      memory: 1Gi
+  ingress:
+    domainname: wbc-horak.dyn.cloud.e-infra.cz
+    pathprefix: /
+  env:
+    <<: *global-env
+    WBC_WBS_SERVER_API_URL:
+      function: env.frontendUri
+      args: [workbenchService, url]
+    WBC_IDP_HTTPS_NOT_REQUIRED: 'true'
+    WBC_AUTHENTICATION_ON: 'true'
+    WBC_IDP_URL: https://login.aai.lifescience-ri.eu/oidc
+    WBC_CLIENT_ID: 16bff6e9-5aae-4297-a424-48b5e21ee836
+    WBC_AAA_API_URL:
+      function: env.frontendUri
+      args: [aaaService, url]
+    WBC_LOGGING:
+
+
+# This pod is meant for manual maintenance
+manualOperator:
+  kind: ballancer
+  context: apps
+  name: manual-operator
+  ports: 
+    http:
+      port: 10057
+      targetPort: 80
+    ssh:
+      port: 2222
+      targetPort: 22  
+  pod: 
+    image: "cerit.io/rationai/production/maintenance:v0.0.1"
+    imagePullPolicy: Always 
+    replicas: 0
+    #To avoid running as ftp server
+    # command:
+    # - sleep
+    # - infinity
+    command:
+      - /bin/bash
+      - -c
+      - set | grep 'PROXY\|KUBERNETES' | sed -e 's/^/export /' > /home/appuser/.bashrc;
+        touch /home/appuser/.profile;
+        echo '. ~/.bashrc' > /home/appuser/.profile;
+        sed -i -e '/^#?\s*StrictModes (no|yes)/d' /etc/ssh/sshd_config;
+        echo 'StrictModes no' >> /etc/ssh/sshd_config;
+        groupadd --gid 1000 appuser;
+        groupadd --gid 1002 appuser;
+        if [ -n "$SSH_KEY" ]; then mkdir /home/jovyan/.ssh; echo "$SSH_KEY" > /home/appuser/.ssh/authorized_keys; fi;
+        echo 'Acquire {HTTP::proxy "http://proxy.ics.muni.cz:3128";HTTPS::proxy "http://proxy.ics.muni.cz:3128";}' > /etc/apt/apt.conf.d/sensitive-cloud-proxy;
+        tini -- /usr/sbin/sshd -D -e
+    requests:
+      cpu: 1
+      memory: 1Gi
+    limits:
+      cpu: 1
+      memory: 1Gi
+  env:
+    <<: *global-env
+    NO_PROXY:
+      function: env.noproxy
+      args: [workbenchService, idMapperService, appService, marketplace, aaaService, clinicalDataService, wsiService, storageMapperService, examinationService, annotationService, jobService]
+    KC_REALM_URL: https://login.aai.lifescience-ri.eu/oidc
+    KC_TOKEN_URL: https://login.aai.lifescience-ri.eu/oidc/token
+    KC_AUTH_URL: https://login.aai.lifescience-ri.eu/oidc/authorize
+    ID_MAPPER_URL:
+      function: env.serviceUri
+      args: [idMapperService, url] 
+    AAA_SERVICE_URL:
+      function: env.serviceUri
+      args: [aaaService, url]
+    MARKETPLACE_SERVICE_URL:
+      function: env.serviceUri
+      args: [marketplace, url]
+    MEDICAL_DATA_SERVICE_URL:
+      function: env.serviceUri
+      args: [medicalDataService, url] 
+    APP_SERVICE_URL:
+      function: env.serviceUri
+      args: [appService, url] 
+    WB_SERVICE_URL:
+      function: env.serviceUri
+      args: [workbenchService, url]
+    WBS_CLIENT_ID: 16bff6e9-5aae-4297-a424-48b5e21ee836
+    WBS_CLIENT_SECRET: 3d578bfe-8e75-4cd8-a278-cf5b2eb20acc3d67d1fc-559c-455b-b942-c3d90022af51 #todo how to deal with secrets? maybe different block env secrets
+manualOperatorSecrets:
+  kind: secret
+  context: apps
+  name: manual-operator-keys
+  data:
+    keys: >
+      ssh-rsa AAAAB3NzaC1yc2EAAAADAQABAAABAQCisaIE+G0+hHVUqbys8pFFRye+JicIBUkcypp2SI9XebV0GcR2+FP9NGlaSZxNCF9iDU+M3cdsMvvQbVbD6RVPxG4CzC2JBePUCiA5+Wt8ZaGOFVwIX8ApmuqQ4mR+0X3pi7R9qmirjATpf4aAippDf8Ma6Tqp1S0WKf9gSDsec6Tu6fUtkJ35pK3hdHrVFKS4uO3ocbgXb8kbqarVhPpvGdvSvY7tiRHsK95FU0nQopG9TPncfOg8vdgW1TWfBgyoYMfNDo+DEtFWoQ5zrVWsEHCon+CdWuM4hOm7M2YMu9HAzvEDmPWVjflPQLwM1H4rkXsmmA5f6wyvsM6boqC9 the_director@DESKTOP-4QAVCET
+  type: Opaque
+
+
+rayProstateService:
+  kind: deployment
+  context: jobs
+  name: ray-prostate
+  serveConfigV2: |
+       applications:
+         - name: ProstateCancer
+           import_path: app:app
+           route_prefix: / 
+  image: cerit.io/rationai/pathology/prostate-cancer:1.0.0
+  head:
+    requests:
+      cpu: 4
+      memory: 6Gi
+    limits:
+      cpu: 4
+      memory: 6Gi
+    pvc:
+    - name: wsi-storage-pvc
+      target: wsiPvcClaim
+      mountPath: /data
+      subPath: job_outputs
+  workers:
+    - name: cpu-worker
+      replicas: 1
+      requests:
+        cpu: 4
+        memory: 6Gi
+      limits:
+        cpu: 4
+        memory: 6Gi
+      pvc:
+      - name: wsi-storage-pvc
+        target: wsiPvcClaim
+        mountPath: /data
+        subPath: job_outputs
