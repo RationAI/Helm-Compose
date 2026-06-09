@@ -30,7 +30,7 @@ mlServe:
 
 Notes:
 
-- **`serveConfigV2` is a string**, not a structured map. Write it as a literal block scalar (`|`) — the chart embeds it verbatim into the RayService spec, where KubeRay parses it as YAML. Structured form does not render correctly.
+- `serveConfigV2` can be written as either a literal block scalar (`|` followed by inline YAML) or as a structured map — both render correctly. The string form matches KubeRay's own documentation; the structured form is more diff-friendly when extending. Pick one per service and stick with it.
 - `image` is the Ray image used for both head and workers; there is no per-group override.
 - Head `requests` + `limits` are optional but should normally both be set (the chart emits resources only when both are present).
 - `rayVersion` defaults to `"2.24.0"` and can be overridden at the entry level.
