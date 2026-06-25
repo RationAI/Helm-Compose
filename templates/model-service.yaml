@@ -1,0 +1,231 @@
+{{- $ := . }}
+{{- range $contextKey, $context := .Values }}
+{{- $kind := include "namespace.validNamespaceKind" (list $ $contextKey) | trim }}
+{{- if $kind }}
+{{- $contextNamespace := include "namespace.resolve" (list $ "YAML template: model-service" $contextKey) }}
+{{- if and $contextNamespace (eq $kind "model-service")}}
+
+{{- $defaultUser := default 1000 $.Values.xGlobalUser }}
+
+apiVersion: ray.io/v1
+kind: RayService
+metadata:
+  name: {{ $contextNamespace }}
+spec:
+  serveConfigV2: |
+    applications:
+{{ $context.applications | toYaml | indent 4 }}
+  rayClusterConfig:
+    rayVersion: {{ default "2.53.0" $context.rayVersion }}
+    enableInTreeAutoscaling: {{ default true $context.enableAutoscaling }}
+    autoscalerOptions:
+      idleTimeoutSeconds: {{ default 60 $context.autoscalerIdleTimeout }}
+      securityContext:
+        runAsUser: {{ $defaultUser }}
+        allowPrivilegeEscalation: false
+        capabilities:
+          drop: ["ALL"]
+    headGroupSpec:
+      rayStartParams:
+{{- if hasKey $context.head "rayStartParams" }}
+{{ toYaml $context.head.rayStartParams | indent 8 }}
+{{- else }}
+        num-cpus: "0"
+{{- end }}
+        dashboard-host: "0.0.0.0"
+      template:
+        spec:
+          securityContext:
+            fsGroupChangePolicy: OnRootMismatch
+            runAsNonRoot: true
+            seccompProfile:
+              type: RuntimeDefault
+          containers:
+            - name: {{ $contextNamespace }}-ray-head
+              image: {{ $context.image }}
+              imagePullPolicy: {{ default "Always" $context.imagePullPolicy }}
+              securityContext:
+                runAsUser: {{ $defaultUser }}
+                allowPrivilegeEscalation: false
+                capabilities:
+                  drop: ["ALL"]
+{{- if and $context.head.limits $context.head.requests }}
+              resources:
+                limits:
+                  cpu: {{ $context.head.limits.cpu }}
+                  memory: {{ $context.head.limits.memory }}
+                requests:
+                  cpu: {{ $context.head.requests.cpu }}
+                  memory: {{ $context.head.requests.memory }}
+{{- end }}
+{{- if $context.env }}
+              env:
+  {{- range $key, $val := $context.env }}
+    {{- if and $val (kindIs "map" $val) }}
+      {{- $helper := index $val "function" }}
+      {{- if not (kindIs "string" $helper) }}
+        {{- fail (printf "Invalid env %s! Does not specify function name, but is an object" $key) }}
+      {{- end -}}
+      {{- $args := index $val "args" }}
+      {{- if not $args }}
+        {{- $args = list }}
+      {{- end }}
+      {{- $args = prepend $args $ }}
+                - name: {{ $key }}
+{{ include $helper $args | indent 18 }}
+    {{- else }}
+                - name: {{ $key }}
+                  value: {{ $val | quote }}
+    {{- end }}
+  {{- end }}
+{{- end }}
+              ports:
+                - containerPort: 6379
+                  name: gcs-server
+                - containerPort: 8265
+                  name: dashboard
+                - containerPort: 10001
+                  name: client
+                - containerPort: 8000
+                  name: serve
+{{- if $context.head.pvcs }}
+              volumeMounts:
+  {{- range $vol := $context.head.pvcs }}
+                - name: {{ $vol.name }}
+                  mountPath: {{ $vol.mount }}
+    {{- if $vol.subPath }}
+                  subPath: {{ $vol.subPath }}
+    {{- end }}
+  {{- end }}
+          volumes:
+  {{- range $vol := $context.head.pvcs }}
+    {{- if $vol.claimName }}
+            - name: {{ $vol.name }}
+              persistentVolumeClaim:
+                claimName: {{ $vol.claimName }}
+    {{- else if $vol.target }}
+      {{- $pvcName := include "volumes.pvc.claimName" (list $ $vol.target) }}
+            - name: {{ $vol.name }}
+              persistentVolumeClaim:
+                claimName: {{ $pvcName }}
+    {{- else }}
+            - name: {{ $vol.name }}
+              emptyDir: {}
+    {{- end }}
+  {{- end }}
+{{- end }}
+    workerGroupSpecs:
+{{- range $worker := $context.workerGroups }}
+      - groupName: {{ $contextNamespace }}-{{ $worker.name }}
+        replicas: {{ default 0 $worker.replicas }}
+        minReplicas: {{ default 0 $worker.minReplicas }}
+        maxReplicas: {{ default 1 $worker.maxReplicas }}
+        rayStartParams:
+{{- if hasKey $worker "rayStartParams" }}
+{{ toYaml $worker.rayStartParams | indent 10 }}
+{{- else if and (hasKey $worker "resources") (hasKey $worker.resources "limits") (hasKey $worker.resources.limits "cpu") }}
+          num-cpus: "{{ $worker.resources.limits.cpu }}"
+{{- else }}
+          num-cpus: "1"
+{{- end }}
+        template:
+          spec:
+            securityContext:
+              fsGroupChangePolicy: OnRootMismatch
+              runAsNonRoot: true
+              runAsUser: {{ $defaultUser }}
+              seccompProfile:
+                type: RuntimeDefault
+            containers:
+              - name: {{ $contextNamespace }}-{{ $worker.name }}-pod
+                image: {{ default $context.image $worker.image }}
+                imagePullPolicy: {{ default "Always" $context.imagePullPolicy }}
+                securityContext:
+                  allowPrivilegeEscalation: false
+                  capabilities:
+                    drop: ["ALL"]
+                  runAsUser: {{ $defaultUser }}
+                lifecycle:
+                  preStop:
+                    exec:
+                      command: ["/bin/sh", "-c", "ray stop"]
+{{- if or $context.env $worker.env }}
+                env:
+  {{- range $key, $val := $context.env }}
+    {{- if and $val (kindIs "map" $val) }}
+      {{- $helper := index $val "function" }}
+      {{- if not (kindIs "string" $helper) }}
+        {{- fail (printf "Invalid env %s! Does not specify function name, but is an object" $key) }}
+      {{- end -}}
+      {{- $args := index $val "args" }}
+      {{- if not $args }}
+        {{- $args = list }}
+      {{- end }}
+      {{- $args = prepend $args $ }}
+                  - name: {{ $key }}
+{{ include $helper $args | indent 20 }}
+    {{- else }}
+                  - name: {{ $key }}
+                    value: {{ $val | quote }}
+    {{- end }}
+  {{- end }}
+  {{- range $key, $val := $worker.env }}
+    {{- if and $val (kindIs "map" $val) }}
+      {{- $helper := index $val "function" }}
+      {{- if not (kindIs "string" $helper) }}
+        {{- fail (printf "Invalid env %s! Does not specify function name, but is an object" $key) }}
+      {{- end -}}
+      {{- $args := index $val "args" }}
+      {{- if not $args }}
+        {{- $args = list }}
+      {{- end }}
+      {{- $args = prepend $args $ }}
+                  - name: {{ $key }}
+{{ include $helper $args | indent 20 }}
+    {{- else }}
+                  - name: {{ $key }}
+                    value: {{ $val | quote }}
+    {{- end }}
+  {{- end }}
+{{- end }}
+{{- if hasKey $worker "resources" }}
+                resources:
+  {{- if hasKey $worker.resources "requests" }}
+                  requests:
+{{ toYaml $worker.resources.requests | indent 20 }}
+  {{- end }}
+  {{- if hasKey $worker.resources "limits" }}
+                  limits:
+{{ toYaml $worker.resources.limits | indent 20 }}
+  {{- end }}
+{{- end }}
+{{- if $context.pvcs }}
+                volumeMounts:
+  {{- range $vol := $context.pvcs }}
+                  - name: {{ $vol.name }}
+                    mountPath: {{ $vol.mount }}
+    {{- if $vol.subPath }}
+                    subPath: {{ $vol.subPath }}
+    {{- end }}
+  {{- end }}
+            volumes:
+  {{- range $vol := $context.pvcs }}
+    {{- if $vol.claimName }}
+              - name: {{ $vol.name }}
+                persistentVolumeClaim:
+                  claimName: {{ $vol.claimName }}
+    {{- else if $vol.target }}
+      {{- $pvcName := include "volumes.pvc.claimName" (list $ $vol.target) }}
+              - name: {{ $vol.name }}
+                persistentVolumeClaim:
+                  claimName: {{ $pvcName }}
+    {{- else }}
+              - name: {{ $vol.name }}
+                emptyDir: {}
+    {{- end }}
+  {{- end }}
+{{- end }}
+{{- end }}{{- /* end range workerGroups */ -}}
+{{- end }}{{- /* end if contextNamespace and kind */ -}}
+{{- end }}{{- /* end if kind */ -}}
+{{- end }}{{- /* end range */ -}}
