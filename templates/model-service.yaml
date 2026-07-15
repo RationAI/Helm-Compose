@@ -5,6 +5,16 @@
 {{- $contextNamespace := include "namespace.resolve" (list $ "YAML template: model-service" $contextKey) }}
 {{- if and $contextNamespace (eq $kind "model-service")}}
 
+{{- if not $context.image }}
+  {{- fail (printf "['model-service' %s] 'image' is required" $contextKey) }}
+{{- end }}
+{{- if not $context.applications }}
+  {{- fail (printf "['model-service' %s] 'applications' is required and must be a non-empty list" $contextKey) }}
+{{- end }}
+{{- if not $context.workerGroups }}
+  {{- fail (printf "['model-service' %s] 'workerGroups' is required and must be a non-empty list" $contextKey) }}
+{{- end }}
+
 {{- $defaultUser := default 1000 $.Values.xGlobalUser }}
 
 apiVersion: ray.io/v1
@@ -17,7 +27,7 @@ spec:
 {{ $context.applications | toYaml | indent 4 }}
   rayClusterConfig:
     rayVersion: {{ default "2.53.0" $context.rayVersion }}
-    enableInTreeAutoscaling: {{ default true $context.enableAutoscaling }}
+    enableInTreeAutoscaling: {{ if hasKey $context "enableAutoscaling" }}{{ $context.enableAutoscaling }}{{ else }}true{{ end }}
     autoscalerOptions:
       idleTimeoutSeconds: {{ default 60 $context.autoscalerIdleTimeout }}
       securityContext:
