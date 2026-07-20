@@ -44,6 +44,7 @@ helm-compose/
     ├── postgres-database.yaml  # CloudNativePG Cluster (kind: pg-database)
     ├── postgres-backup.yaml    # ScheduledBackup (kind: pg-backup)
     ├── ray.yaml                # RayService (kind: ray)
+    ├── model-service.yaml      # RayService multi-app (kind: model-service)
     └── $tests.yaml             # helm test scaffold
 ```
 
@@ -235,6 +236,49 @@ Renders a `ScheduledBackup`. Required: `specs.backupSchedule` (cron string), `sp
 
 Renders a `RayService`. Required: `serveConfigV2`, `image`, `head.limits` + `head.requests` (if either set, both required), `workers` list. Each worker: `name`, `replicas` (number or `"auto"` — in which case `autoscaling_config.min_replicas` is used), optional `autoscaling_config.{min_replicas, max_replicas}`, optional `resources.{limits, requests}`, optional `rayStartParams` (overrides cpu-from-limits default), optional `pvc` (same shape as `pod.pvc`). `rayVersion` defaults to `"2.24.0"`. `env` follows the same scalar / `{function, args}` pattern as deployments. Head pod exposes ports 6379 (gcs), 8265 (dashboard), 10001 (client), 8000 (serve).
 
+### `model-service` — `templates/model-service.yaml`
+
+Renders a `RayService` for multi-application, multi-worker-pool model serving. Differs from `ray` in three ways: (1) `serveConfigV2` is generated from a structured `applications` list rather than a raw string; (2) `pvcs` is a top-level list applied to every worker group — the head mounts nothing by default and uses the separate opt-in `head.pvcs` field; (3) each worker group can override the top-level `image` and add group-specific `env` entries (e.g. GPU secret tokens).
+
+Required: `image`, `head.{requests,limits}` (both together), `workerGroups` list, `applications` list.
+
+`head` fields:
+
+| Field | Notes |
+|---|---|
+| `requests`, `limits` | Both required if either is set. Keys: `cpu`, `memory`. |
+| `rayStartParams` | Map emitted verbatim. Default: `num-cpus: "0"`. `dashboard-host` is always appended. |
+
+`workerGroups[*]` fields:
+
+| Field | Notes |
+|---|---|
+| `name` | Becomes `groupName: <resolve>-<name>`. |
+| `replicas` | Default `0`. |
+| `minReplicas`, `maxReplicas` | Required for autoscaling. Default `0` / `1`. |
+| `rayStartParams` | Map emitted verbatim. Default: `num-cpus` derived from `resources.limits.cpu`. |
+| `resources.{requests,limits}` | Full `toYaml` passthrough — supports arbitrary extras (`nvidia.com/gpu`, `nvidia.com/mig-2g.20gb`, etc.). |
+| `image` | Optional per-group image override (falls back to top-level `image`). |
+| `env` | Optional map of additional env vars for this worker group (appended after shared `env`). Same scalar / `{function,args}` form. |
+
+`pvcs[*]` fields (top-level, applied to all worker groups; head uses `head.pvcs` instead):
+
+| Field | Notes |
+|---|---|
+| `name` | Volume name. |
+| `mount` | Mount path in the container. |
+| `subPath` | Optional sub-path within the PVC. |
+| `target` | References another service key (`kind: pvc` → PVC, absent → emptyDir). |
+| `claimName` | Explicit claim name — bypasses `namespace.resolve` (use for external PVCs). |
+
+`applications` is a YAML list rendered verbatim into `serveConfigV2`. Each entry is a Ray Serve application object (`name`, `import_path`, `route_prefix`, `runtime_env`, `deployments`). Pass through exactly what KubeRay's serveConfigV2 schema expects.
+
+`enableAutoscaling` defaults to `true`. `autoscalerIdleTimeout` defaults to `60`.
+
+`rayVersion` defaults to `"2.53.0"`.
+
+Head exposes ports 6379 (gcs-server), 8265 (dashboard), 10001 (client), 8000 (serve).
+
 **Keep in sync:** each subsection mirrors the corresponding file in `templates/`.
 
 ---
@@ -245,8 +289,8 @@ Renders a `RayService`. Required: `serveConfigV2`, `image`, `head.limits` + `hea
 - `metadata.name` is always the value returned by `namespace.resolve`. The single exception is the `-secret` / `-postgres` / `-postgres-app` suffix — add it after the resolved name, mirroring `secret.yaml:11` and `postgres-database.yaml:11`.
 - Anchors for shared blocks (`<<: *global-env`, `<<: *global-storage`) are how instance files compose. Preserve them when editing examples — inlining the merged form makes the instance harder to read and easier to drift.
 - `exactName` is **presence-based**. Writing `exactName: false` still disables the prefix. If you mean "use the prefix", omit the key.
-- `env:` value handling is reimplemented identically in `deployment.yaml`, `ray.yaml`, and `secret.yaml`. If you change the `{function, args}` calling convention, update all three.
-- `pod.pvc[*].target` switches by the target's `kind` (`pvc` → PVC, `configmap` → ConfigMap, absent → emptyDir). This three-way switch appears in `deployment.yaml` and `ray.yaml`; if you extend it, extend both.
+- `env:` value handling is reimplemented identically in `deployment.yaml`, `ray.yaml`, `model-service.yaml`, and `secret.yaml`. If you change the `{function, args}` calling convention, update all four.
+- `pod.pvc[*].target` switches by the target's `kind` (`pvc` → PVC, `configmap` → ConfigMap, absent → emptyDir). This three-way switch appears in `deployment.yaml` and `ray.yaml`; if you extend it, extend both. `model-service.yaml` handles only `pvc` and `emptyDir` (no configmap) and also supports an explicit `claimName` field that bypasses `namespace.resolve` for externally-managed PVCs.
 - Heartbeat string form requires an HTTP port (single `port + pod.targetPort` form, or a `ports` entry named `http`). The map form does not.
 - Container security: `drop: [ALL]`, `allowPrivilegeEscalation: false`, `runAsNonRoot: true`, `seccompProfile: RuntimeDefault` are the floor. Don't introduce a kind that omits them.
 
