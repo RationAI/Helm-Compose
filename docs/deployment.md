@@ -96,9 +96,15 @@ api:
         subPath: config.yaml     # mount a single file
       - name: scratch
         mount: /tmp/scratch      # no target → emptyDir
+      - name: dshm
+        mount: /dev/shm          # tmpfs emptyDir (see below)
+        medium: Memory
+        sizeLimit: 16Gi
 ```
 
 `subPath` is optional. Duplicate `name`s across the list are deduplicated automatically (useful when `init` and `pod` share a volume). Targets that are neither `pvc` nor `configmap` cause a render-time failure.
+
+A `target`-less entry is an `emptyDir`. By default it is disk-backed and unbounded; add `medium: Memory` to make it a RAM-backed tmpfs and/or `sizeLimit` to cap it. The common case is `/dev/shm` for workloads that need a large shared-memory segment (the Kubernetes equivalent of Docker's `ipc: host` / `--shm-size`), e.g. vLLM inter-GPU IPC buffers.
 
 ## Liveness and readiness probes
 
@@ -267,8 +273,11 @@ api:
     command: ["python"]
     args: ["-m", "app", "--workers", "4"]
     targetPort: 8080
+    terminationGracePeriodSeconds: 30   # default: 5
     # ...
 ```
+
+`terminationGracePeriodSeconds` defaults to 5. Raise it for pods that need time to drain in-flight work on shutdown (inference servers, long-request backends). `pod.nodeSelector` (arbitrary node labels) and `pod.runtimeClassName` are also accepted here — see [GPU scheduling](#gpu-scheduling).
 
 ## Overriding security context
 
@@ -285,6 +294,42 @@ api:
 ```
 
 The cluster-wide defaults move via `xGlobalUser` / `xGlobalGroup` / `xGlobalFsGroup`. Don't loosen the no-root / no-caps defaults without a comment in the values file explaining why — every existing service runs under them.
+
+## GPU scheduling
+
+`pod.gpu` requests GPU (or other extended) resources. It is a map of `resource-name: quantity`, mirrored into **both** `limits` and `requests` (Kubernetes requires request == limit for extended resources), alongside the normal `cpu`/`memory`:
+
+```yaml
+inference:
+  kind: deployment
+  context: ml
+  name: inference
+  port: 8000
+  pod:
+    image: vllm/vllm-openai:v0.10.2
+    targetPort: 8000
+    requests: { cpu: 4, memory: 32Gi }
+    limits:   { cpu: 8, memory: 64Gi }
+    gpu:
+      nvidia.com/gpu: 1              # whole GPU
+      # nvidia.com/mig-1g.10gb: 1    # 10GB MIG slice
+      # nvidia.com/mig-2g.20gb: 1    # 20GB MIG slice
+```
+
+Whole GPUs use `nvidia.com/gpu: <n>`; fractional MIG slices use `nvidia.com/mig-1g.10gb` (10GB) or `nvidia.com/mig-2g.20gb` (20GB).
+
+**Pin the GPU type** with `pod.nodeSelector` against the node label `nvidia.com/gpu.product`:
+
+```yaml
+  pod:
+    # ...
+    nodeSelector:
+      nvidia.com/gpu.product: NVIDIA-A100-80GB-PCIe
+```
+
+Known product values: `NVIDIA-A10`, `NVIDIA-A100-80GB-PCIe`, `NVIDIA-A40`, `NVIDIA-H100-PCIe`, `NVIDIA-L4`. `nodeSelector` is a generic map (any node labels), not GPU-specific. `pod.runtimeClassName` is also available if a GPU runtime class must be selected.
+
+GPU pods often load slowly (large model download + weight load). Widen the startup window with an explicit `readinessProbe` (`failureThreshold` × `periodSeconds` ≥ expected load time) and a generous `terminationGracePeriodSeconds` (see below) so in-flight requests drain on shutdown.
 
 ## `ballancer` — external load balancer
 

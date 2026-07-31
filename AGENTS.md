@@ -185,8 +185,12 @@ Ports — exactly one of:
 | `image`, `imagePullPolicy` (default `Always`) | |
 | `command`, `args` | Optional lists. |
 | `replicas` | Default `1`. |
+| `terminationGracePeriodSeconds` | Default `5`. Raise for pods that drain in-flight work on shutdown. |
 | `user` / `group` / `fsGroup` | Override `xGlobalUser` / `xGlobalGroup` / `xGlobalFsGroup`. |
-| `pvc` | List of `{ name, target, mount, subPath? }`. `target` references another service key; if it's `kind: pvc` → mounted as PVC, `kind: configmap` → mounted as ConfigMap, missing/`null` → `emptyDir`. Duplicate `name`s are deduplicated. |
+| `gpu` | Map `resource-name → quantity` (e.g. `nvidia.com/gpu: 1`, `nvidia.com/mig-2g.20gb: 1`). Mirrored into both `limits` and `requests` (extended resources require request == limit). |
+| `nodeSelector` | Map of node labels. Pin GPU type via `nvidia.com/gpu.product: <NVIDIA-A100-80GB-PCIe\|NVIDIA-H100-PCIe\|NVIDIA-A40\|NVIDIA-A10\|NVIDIA-L4>`. |
+| `runtimeClassName` | Optional pod runtime class. |
+| `pvc` | List of `{ name, target, mount, subPath?, medium?, sizeLimit? }`. `target` references another service key; if it's `kind: pvc` → mounted as PVC, `kind: configmap` → mounted as ConfigMap, missing/`null` → `emptyDir`. For the `emptyDir` case, `medium: Memory` makes it a RAM tmpfs and `sizeLimit` caps it (e.g. `/dev/shm` for vLLM IPC). Duplicate `name`s are deduplicated. |
 | `heartbeat` | String path → standard httpGet liveness+readiness on the `http` port (initialDelay 60, period 30/20, failureThreshold 6/200). Map → merged with defaults `{initialDelaySeconds:90, periodSeconds:900, timeoutSeconds:20}` and used for both probes. |
 | `livenessProbe` / `readinessProbe` | Map alternative if `heartbeat` is omitted; merged with same defaults. |
 | `awaitEnv` | `{function, args}` resolving to a URL; emits a `wait-for-<service>` init container using `xWaitDependencyImage` that blocks until a 200 response. |

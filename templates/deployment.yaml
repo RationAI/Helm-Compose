@@ -95,7 +95,14 @@ spec:
 {{- if $context.pod.serviceAccountName }}
       serviceAccountName: {{ $context.pod.serviceAccountName }}
 {{- end }}
-      terminationGracePeriodSeconds: 5
+{{- if $context.pod.nodeSelector }}
+      nodeSelector:
+{{ toYaml $context.pod.nodeSelector | indent 8 }}
+{{- end }}
+{{- if $context.pod.runtimeClassName }}
+      runtimeClassName: {{ $context.pod.runtimeClassName }}
+{{- end }}
+      terminationGracePeriodSeconds: {{ default 5 $context.pod.terminationGracePeriodSeconds }}
       securityContext:
         fsGroup: {{ default $defaultFsGroup $context.pod.fsGroup }}
         fsGroupChangePolicy: OnRootMismatch
@@ -305,9 +312,16 @@ spec:
           limits:
             cpu: {{ $context.pod.limits.cpu }}
             memory: {{ $context.pod.limits.memory }}
+{{- range $gpuKey, $gpuVal := $context.pod.gpu }}
+            {{ $gpuKey }}: {{ $gpuVal }}
+{{- end }}
           requests:
             cpu: {{ $context.pod.requests.cpu }}
             memory: {{ $context.pod.requests.memory }}
+{{- /* Extended (GPU) resources must have request == limit; mirror them here. */ -}}
+{{- range $gpuKey, $gpuVal := $context.pod.gpu }}
+            {{ $gpuKey }}: {{ $gpuVal }}
+{{- end }}
 {{- if $context.pod.pvc }}
         volumeMounts:
 {{- range $vol := $context.pod.pvc }}
@@ -326,7 +340,17 @@ spec:
 
     {{- if not $vol.target }}
         - name: {{ $vol.name }}
+      {{- if or $vol.medium $vol.sizeLimit }}
+          emptyDir:
+        {{- if $vol.medium }}
+            medium: {{ $vol.medium }}
+        {{- end }}
+        {{- if $vol.sizeLimit }}
+            sizeLimit: {{ $vol.sizeLimit }}
+        {{- end }}
+      {{- else }}
           emptyDir: {}
+      {{- end }}
     {{- else }}
       {{- $pvcName := include "volumes.pvc.claimName" (list $ $vol.target) }}
       {{- if $pvcName }}
