@@ -21,9 +21,20 @@ spec:
   serveConfigV2:
 {{ $context.serveConfigV2 | toYaml | indent 4 }}
 {{- end }}
-
   rayClusterConfig:
     rayVersion: {{ default "2.24.0" $context.rayVersion }}
+{{- if hasKey $context "enableInTreeAutoscaling" }}
+    enableInTreeAutoscaling: {{ $context.enableInTreeAutoscaling }}
+{{- end }}
+    autoscalerOptions:
+      idleTimeoutSeconds: {{ default 60 $context.autoscalerIdleTimeout }}
+      securityContext:
+        allowPrivilegeEscalation: false
+        capabilities:
+          drop: ["ALL"]
+        runAsNonRoot: true
+        seccompProfile:
+          type: "RuntimeDefault"
     headGroupSpec:
       rayStartParams:
 {{- if hasKey $context.head "rayStartParams" }}
