@@ -39,7 +39,11 @@ value: {{ include "uri.internal" . }}
 {{- end }}
 
 {{- $hostname := $serviceNamespace}}
-{{- $url := printf "%s%s:%d" $protocol $hostname ($values.port | int) }}
+{{- /* resolve through utils.httpPort so both the single-HTTP (`port:`) and the
+   named (`ports:`) forms work; reading $values.port directly yielded ":0" for the
+   latter. Fails loudly if a named-ports service has no port called 'http'. */}}
+{{- $httpPort := include "utils.httpPort" (list $ $serviceKey "service") }}
+{{- $url := printf "%s%s:%d" $protocol $hostname ($httpPort | int) }}
 {{- $r := false }}
 
 {{- if eq "host" $apiKey }}
@@ -544,9 +548,9 @@ value: {{ include "utils.namedPort" . | quote }}
 {{- range $key, $val := $context.ports }}
   {{- if eq $key $portName -}}
     {{- if eq $portType "pod" -}}
-      {{- $value = $context.targetPort -}}
+      {{- $value = $val.targetPort -}}
     {{- else if eq $portType "service" -}}
-      {{- $value = $context.port -}}
+      {{- $value = $val.port -}}
     {{- else }}
       {{- fail (printf "Invalid type %s for named port '%s' of service %s!" $portName $portType $serviceKey) }}
     {{- end -}}

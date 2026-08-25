@@ -2,7 +2,7 @@
 
 A `ConfigMap` carrying a single text payload, mounted into a pod as a file via the deployment's volume mechanism. Use this for app configuration files (YAML/JSON/INI) the container reads at startup.
 
-For multi-key configmaps, declare multiple `configmap` entries — each renders one Kubernetes ConfigMap with one data key, and a pod can mount several.
+For multi-key configmaps, declare multiple `configmap` entries — each renders one Kubernetes ConfigMap with one data key, and a pod can mount several. There is no limit on how many entries a single context may declare; each becomes its own manifest document.
 
 ## Minimum
 
@@ -71,4 +71,4 @@ With `subPath`, `mount` is the full file path and the in-container file is exact
 - [deployment.md](deployment.md#mounting-volumes) — the consumer side, including the three-way `pvc`/`configmap`/`emptyDir` switch.
 - [recipes.md](recipes.md#mount-a-configmap-as-a-file) — quick recipe form of this page.
 - `../AGENTS.md` §6 (`configmap` reference).
-- `../example.yaml` — `appConfig` entry mounted by `api`.
+- `../example.yaml` — `appConfig` mounted by `api`, and `gatewayConfig` mounted by `gateway` (two configmaps in one context).

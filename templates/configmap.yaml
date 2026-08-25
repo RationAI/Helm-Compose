@@ -4,7 +4,7 @@
 {{- if $kind }}
 {{- $contextNamespace := include "namespace.resolve" (list $ "YAML template: configmap" $contextKey) }}
 {{- if eq $kind "configmap" }}
-
+---
 apiVersion: v1
 kind: ConfigMap
 metadata:

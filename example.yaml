@@ -89,6 +89,18 @@ appConfig:
     feature_flags:
       experimental_api: false
 
+# A second configmap in the same context — see docs/configmap.md
+# Each `configmap` entry renders one ConfigMap with one data key; declare as many
+# as you need and mount them side by side.
+gatewayConfig:
+  kind: configmap
+  context: core
+  name: gateway.conf
+  content: |
+    listen 8080;
+    admin_listen 9901;
+    upstream api;
+
 # A secret — see docs/secret.md
 # Two forms: a literal value, and a computed value (`uri.internal` returns a
 # bare string; helpers that return YAML fragments are NOT usable in data:).
@@ -189,6 +201,49 @@ worker:
     DB_USER: appuser
   api:
     health: /health
+
+# A multi-port deployment behind an ingress — see docs/deployment.md#multiple-ports
+# Uses the named-ports form: the public traffic port is named `http`, which is what
+# the ingress backend and the NetworkPolicy resolve to. The `admin` port is reachable
+# only in-cluster, at <release>-<name>:9901 — the ingress never sees it.
+gateway:
+  kind: deployment
+  context: core
+  name: gateway
+  ports:
+    http:
+      port: 8080
+      targetPort: 8080
+    admin:
+      port: 9901
+      targetPort: 9901
+  pod:
+    image: ghcr.io/example/gateway:v1
+    replicas: 1
+    requests:
+      cpu: 100m
+      memory: 128Mi
+    limits:
+      cpu: 500m
+      memory: 512Mi
+    pvc:
+      - name: gateway-conf
+        target: gatewayConfig
+        mount: /etc/gateway/gateway.conf
+        subPath: gateway.conf
+    # the named-ports form has no single implied HTTP path, so string-form
+    # `heartbeat` is replaced by an explicit probe here
+    livenessProbe:
+      tcpSocket:
+        port: 8080
+  ingress:
+    domainname: demo.example.com
+    pathprefix: /gateway
+  env:
+    <<: *global-env
+    ADMIN_PORT:
+      function: env.namedPort
+      args: [gateway, admin, service]
 
 # A load-balancer service — see docs/deployment.md#ballancer
 # `ballancer` differs from `deployment` only by emitting `type: LoadBalancer`.

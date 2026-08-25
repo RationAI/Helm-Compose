@@ -244,6 +244,50 @@ For composing inside other helpers, the string-returning `utils.httpPort` and `u
 
 ---
 
+## Expose one port publicly and keep another internal
+
+Use the named-ports form and call the published one `http` — that is the name the ingress backend, the NetworkPolicy and string-form `heartbeat` all resolve to. Every other port still lands on the ClusterIP service, reachable in-cluster only:
+
+```yaml
+gateway:
+  kind: deployment
+  context: core
+  name: gateway
+  ports:
+    http:                       # ingress routes here
+      port: 8080
+      targetPort: 8080
+    admin:                      # demo-core-gateway:9901, in-cluster only
+      port: 9901
+      targetPort: 9901
+  pod:
+    image: ghcr.io/example/gateway:v1
+    requests: { cpu: 100m, memory: 128Mi }
+    limits:   { cpu: 500m, memory: 512Mi }
+    livenessProbe:              # string-form heartbeat needs a single HTTP path
+      tcpSocket:
+        port: 8080
+  ingress:
+    domainname: demo.example.com
+    pathprefix: /gateway
+```
+
+A consumer reaches the internal port at `<release>-<name>:<port>`. `env.serviceUri` always composes its URL from the port named `http`, so to hand another service the *internal* port, pass the host and the port separately:
+
+```yaml
+env:
+  GATEWAY_ADMIN_HOST:
+    function: env.serviceUri
+    args: [gateway, host]        # bare hostname, no port
+  GATEWAY_ADMIN_PORT:
+    function: env.namedPort
+    args: [gateway, admin, service]
+```
+
+See the `gateway` entry in `../example.yaml`.
+
+---
+
 ## Share env across many services
 
 Declare an anchor in [globals](globals.md#adding-shared-env), then merge it into each service's `env:`:

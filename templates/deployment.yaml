@@ -26,7 +26,7 @@ spec:
   - port: {{ $context.port }}
     name: http
     targetPort: {{ $context.pod.targetPort }}
-{{- else if $context.ports -}}
+{{- else if $context.ports }}
   ports:
 {{- range $key, $val := $context.ports }}
   - port: {{ $val.port }}
@@ -61,7 +61,7 @@ spec:
   - port: {{ $context.port }}
     name: http
     targetPort: {{ $context.pod.targetPort }}
-{{- else if $context.ports -}}
+{{- else if $context.ports }}
   ports:
 {{- range $key, $val := $context.ports }}
   - port: {{ $val.port }}

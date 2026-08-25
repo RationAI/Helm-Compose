@@ -177,7 +177,9 @@ Required: `kind`, `context`, `name`, `pod.image`, `pod.limits.{cpu,memory}`, `po
 
 Ports — exactly one of:
 - **Single HTTP:** `port: <svc-port>` + `pod.targetPort: <container-port>`. The container port is named `http`; required for `heartbeat` as a string.
-- **Named ports:** `ports: { <name>: { port: <svc>, targetPort: <container> } }`. Name one of them `http` to enable string-form `heartbeat`.
+- **Named ports:** `ports: { <name>: { port: <svc>, targetPort: <container> } }`. Any number of ports; combines freely with `ingress`.
+
+Whichever form is used, the port named `http` is what the `ingress` backend, the NetworkPolicy, and string-form `heartbeat` resolve to (all three go through `utils.httpPort`, which fails if no port carries that name). In a multi-port entry, name the port you want published `http`; the others stay reachable only in-cluster at `<resolve>:<port>`. Resolve any of them into an env var with `env.namedPort`.
 
 `pod` fields:
 
@@ -209,6 +211,7 @@ Ports — exactly one of:
 | `pathprefix` | String or list. If not `/` and not `prefixIgnore`, regex rewrite `<path>(/\|$)(.*)` → `/$2`. List form picks shortest for `uri.frontend` composition. |
 | `exactpath` | String or list. Emitted as `pathType: Exact` rules. |
 | `prefixIgnore` | If truthy, disables the regex rewrite (the upstream serves the prefix itself). |
+| `annotations` | Map merged over the chart defaults, overwriting them on key collision. Values are stringified — quote numbers. Share a set across ingresses with a YAML anchor (`<<: *anchor`), not a global. Use for `proxy-read-timeout` / `proxy-send-timeout` on long uploads and websockets; ingress-nginx defaults to 60s and returns 504 past it. |
 
 `api` (top-level on the entry, optional): map of `<apiKey> → <path>` consumed by `uri.internal` / `uri.frontend` to compose URLs for declared endpoints (`health`, `metrics`, etc.).
 
@@ -222,7 +225,7 @@ Required: `specs.size`, `specs.class`. Skipped entirely when `specs.existingClai
 
 ### `configmap` — `templates/configmap.yaml`
 
-Required: `name`, `content` (string). Renders a single data key `<name>: <content>` (content indented as block scalar). Mounted via `pod.pvc[*].target` referencing the configmap's service key.
+Required: `name`, `content` (string). Renders a single data key `<name>: <content>` (content indented as block scalar). Mounted via `pod.pvc[*].target` referencing the configmap's service key. A context may declare any number of `configmap` entries; each renders as its own manifest document.
 
 ### `secret` — `templates/secret.yaml`
 

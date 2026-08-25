@@ -57,6 +57,45 @@ api:
 
 Name one of the ports `http` if you want to use the string-form `heartbeat`; otherwise use the map-form (next section).
 
+### The `http` port is the one everything else resolves to
+
+Three consumers look up a port by the name `http`, and they all fail loudly if no port carries that name:
+
+- the `ingress` backend (`ingress.yaml`, via `utils.httpPort … "service"`),
+- the NetworkPolicy port when `xNetworkPolicy.enabled` (via `utils.httpPort … "pod"`),
+- string-form `heartbeat`.
+
+So in a multi-port entry, **name the port you want published `http`** and give the others any other name. This is how you keep a port internal: it lives on the ClusterIP service at `<release>-<name>:<port>` for other pods to reach, and the ingress never routes to it.
+
+```yaml
+gateway:
+  kind: deployment
+  context: core
+  name: gateway
+  ports:
+    http:                    # published — ingress backend resolves here
+      port: 8080
+      targetPort: 8080
+    admin:                   # in-cluster only, at demo-core-gateway:9901
+      port: 9901
+      targetPort: 9901
+  # ...
+  ingress:
+    domainname: demo.example.com
+    pathprefix: /gateway
+```
+
+Any port, `http` or not, can be resolved into an env var with `env.namedPort` ([recipes.md](recipes.md)):
+
+```yaml
+  env:
+    ADMIN_PORT:
+      function: env.namedPort
+      args: [gateway, admin, service]   # portType: "service" or "pod"
+```
+
+Runnable version: the `gateway` entry in `../example.yaml`.
+
 ## Environment variables
 
 Static values are scalar; cross-service values use the `{function, args}` form ([globals.md](globals.md#the-env-value-dsl)):
@@ -171,6 +210,40 @@ ingress:
   pathprefix: /api
   prefixIgnore: true
 ```
+
+### Ingress annotations
+
+The chart applies a fixed default set: `kubernetes.io/ingress.class: nginx`, `kubernetes.io/tls-acme`, `cert-manager.io/cluster-issuer: letsencrypt-prod`, `proxy-body-size: 50000m`, `proxy-buffer-size: 8k`, `client-max-body-size: 50000m` (plus `use-regex` + `rewrite-target` when the prefix rewrite applies). Add to them, or override one, with `ingress.annotations`:
+
+```yaml
+ingress:
+  domainname: demo.example.com
+  pathprefix: /api
+  annotations:
+    nginx.ingress.kubernetes.io/proxy-read-timeout: "3600"
+    nginx.ingress.kubernetes.io/proxy-send-timeout: "3600"
+    nginx.ingress.kubernetes.io/proxy-request-buffering: "off"
+```
+
+The entry's map is merged over the defaults and wins on key collision. Values are stringified, so quote numbers.
+
+To apply the same set to several ingresses, use a YAML anchor — the same idiom as `xEnvGlobal`, no chart-level global involved:
+
+```yaml
+uploadTimeouts: &upload-timeouts
+  nginx.ingress.kubernetes.io/proxy-read-timeout: "3600"
+  nginx.ingress.kubernetes.io/proxy-send-timeout: "3600"
+
+api:
+  # ...
+  ingress:
+    domainname: demo.example.com
+    pathprefix: /api
+    annotations:
+      <<: *upload-timeouts
+```
+
+**Timeouts are the usual reason to reach for this.** ingress-nginx defaults to a 60s `proxy-read-timeout` / `proxy-send-timeout`, and answers **504** when an upstream exchange runs past it — which a large upload over a slow link will, regardless of what the upstream pod's own nginx allows. Long-lived websockets have the same problem: ingress-nginx does not extend its timeouts for upgraded connections.
 
 For multiple paths or exact-match rules:
 

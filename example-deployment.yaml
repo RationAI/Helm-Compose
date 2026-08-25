@@ -1141,7 +1141,7 @@ manualOperatorSecrets:
 
 
 rayProstateService:
-  kind: deployment
+  kind: ray
   context: jobs
   name: ray-prostate
   serveConfigV2: |
