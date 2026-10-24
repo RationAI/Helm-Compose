@@ -257,6 +257,40 @@ ingress:
     - /healthz
 ```
 
+### Ingress router: nginx, nginx-traefik, traefik or gateway
+
+By default an `ingress:` block is published by ingress-nginx. Set `ingress.type` to route it through Traefik (its ingress-nginx compatibility class, or native IngressRoute) or the Gateway API instead (or set `xIngress.type` to switch every entry, see [globals.md](globals.md#choosing-the-ingress-router)):
+
+```yaml
+viewer:
+  kind: deployment
+  # ...
+  ingress:
+    type: gateway            # nginx (default) | nginx-traefik | traefik | gateway
+    domainname: beta.example.com
+    pathprefix: /viewer
+```
+
+`domainname`, `pathprefix`, `exactpath`, `prefixIgnore` keep their meaning for every type; the prefix strip becomes a Traefik `stripPrefix` Middleware or a Gateway `URLRewrite` filter. URLs from `env.frontendUri` are unaffected.
+
+| Type | Per entry | Once per domain (shared by all entries on that host) |
+|---|---|---|
+| `nginx` | `Ingress` | — (cert-manager ingress shim) |
+| `nginx-traefik` | `Ingress` `<resolve>-traefik`, class `nginx-traefik` (+ legacy `nginx` `Ingress` `<resolve>` with `legacyNginx`) | — (cert-manager ingress shim) |
+| `traefik` | `IngressRoute` on `websecure` (+ strip Middleware) | `Certificate`, http→https redirect `IngressRoute` on `web` |
+| `gateway` | `HTTPRoute` | `Gateway` (TLS via cert-manager gateway shim), http→https redirect `HTTPRoute`, external-dns anchor `Service` if `xIngress.dnsTarget` is set |
+| `gateway` + `certificate: false` | `HTTPRoute` on the shared gateway (`xIngress.sharedGateway`, default `kube-system/traefik-gateway`) | http→https redirect `HTTPRoute` on the shared gateway only |
+
+`ingress.certificate` (default `xIngress.certificate`, else `true`) says whether the host needs its own certificate. Set it to `false` for hosts the cluster's shared gateway already covers, e.g. single-label `*.dyn.cloud.e-infra.cz` on kuba. It only affects the gateway type: a traefik `IngressRoute` has no cert-manager shim, so traefik always renders a `Certificate`; nginx keeps the ingress shim. `ingress.issuer` overrides `xIngress.issuer` for one entry. All entries on one domain must agree on `certificate` and `issuer`, or rendering fails.
+
+`nginx-traefik` is the CERIT [migrate-nginx](https://docs.cerit.io/en/docs/kubernetes/expose/migrate-nginx) path for existing services: the same Ingress (regex paths, `rewrite-target`, same TLS `secretName`) with `ingressClassName` and `kubernetes.io/ingress.class` `nginx-traefik`, issuer `letsencrypt-gateway`, and without the body-size annotations (they do not work behind Traefik, which has no body limit). Traefik implements only part of the nginx annotations — check the guide before adding `ingress.annotations` (basic auth is not enforced!). Migration:
+
+1. `legacyNginx: true` + `type: nginx-traefik`: the old `nginx` Ingress `<resolve>` stays, `<resolve>-traefik` is added. Test with `curl --resolve <host>:443:<traefik LB IP>`.
+2. Point the host's CNAME to the Traefik load balancer (`kuba-lb.cloud.e-infra.cz`, `kubas-lb.cloud.trusted.e-infra.cz`); wait for DNS caches.
+3. Remove `legacyNginx`: helm deletes the old Ingresses and cert-manager re-issues the secret via `letsencrypt-gateway` (delete a leftover legacy `Certificate` if it stays).
+
+The gateway type is the one to use for a **hostname that has no DNS record yet**: with `xIngress.dnsTarget` set to the cluster load balancer, external-dns creates the record from the anchor Service. All entries on one domain within a release must use the same traefik / gateway type. A host shared by several releases needs an owner, see [globals.md](globals.md#one-domain-several-releases). For traefik / gateway, `ingress.annotations` are copied onto the route as-is — the nginx defaults (body size, buffers) do not exist there; Traefik enforces no body-size limit by default.
+
 For URLs computed from the ingress (e.g. publishing an OIDC issuer), declare an `api:` map alongside `ingress:`:
 
 ```yaml

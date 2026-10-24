@@ -1,0 +1,181 @@
+{{- /* Per-domain resources for the traefik and gateway ingress routers, rendered once per
+   domainname of this release (several entries may share one host):
+     traefik: Certificate (TLS secret for the IngressRoutes), http->https redirect Middleware + web IngressRoute
+     gateway: Gateway (cert-manager gateway shim issues the TLS secret), http->https redirect HTTPRoute,
+              external-dns anchor Service when xIngress.dnsTarget is set
+     gateway with ingress.certificate false: only the http->https redirect HTTPRoute on the shared gateway
+   nginx / nginx-traefik ingresses keep their cert-manager ingress shim and need nothing here.
+   A domain listed in xIngress.domains with an `owner` context is rendered only by that context's
+   release (even without own entries on it), so several releases can share one host. */}}
+{{- $ := . }}
+{{- $domains := dict }}
+{{- range $contextKey, $context := .Values }}
+{{- $kind := include "namespace.validNamespaceKind" (list $ $contextKey) | trim }}
+{{- if $kind }}
+{{- $contextNamespace := include "namespace.resolve" (list $ "YAML template: ingress-domains" $contextKey) }}
+{{- if and $contextNamespace (eq $kind "deployment") $context.ingress }}
+{{- $ingressType := include "ingress.type" (list $ $contextKey) }}
+{{- if not (has $ingressType (list "nginx" "nginx-traefik")) }}
+  {{- $domain := $context.ingress.domainname }}
+  {{- $known := index $domains $domain }}
+  {{- /* traefik IngressRoutes have no cert-manager shim: CERIT requires an explicit Certificate even on dyn hosts */}}
+  {{- $certificate := or (eq $ingressType "traefik") (include "ingress.certificate" (list $ $contextKey)) | toString }}
+  {{- $issuer := include "ingress.issuer" (list $ $ingressType $contextKey) }}
+  {{- if not $known }}
+    {{- $_ := set $domains $domain (dict "type" $ingressType "service" $contextNamespace "port" (include "utils.httpPort" (list $ $contextKey "service")) "certificate" $certificate "issuer" $issuer) }}
+  {{- else if ne $known.type $ingressType }}
+    {{- fail (printf "['ingress-domains'] domain '%s' is published by both '%s' and '%s' routers in release '%s' (see '%s') - use one ingress type per domain!" $domain $known.type $ingressType $.Release.Name $contextKey) }}
+  {{- else if ne $known.certificate $certificate }}
+    {{- fail (printf "['ingress-domains'] domain '%s' mixes ingress.certificate true and false in release '%s' (see '%s') - use one certificate setting per domain!" $domain $.Release.Name $contextKey) }}
+  {{- else if ne $known.issuer $issuer }}
+    {{- fail (printf "['ingress-domains'] domain '%s' uses issuers '%s' and '%s' in release '%s' (see '%s') - use one issuer per domain!" $domain $known.issuer $issuer $.Release.Name $contextKey) }}
+  {{- end }}
+{{- end }}
+{{- end }}
+{{- end }}
+{{- end }}
+{{- /* owned domains without an entry in the owner release: the Gateway still lives here */}}
+{{- range $domain, $_ := (($.Values.xIngress | default dict).domains | default dict) }}
+  {{- if and (not (index $domains $domain)) (include "ingress.domain" (list $ $domain) | fromYaml).owned }}
+    {{- $_ := set $domains $domain (dict "type" "gateway" "certificate" "true" "issuer" (include "ingress.issuer" (list $ "gateway"))) }}
+  {{- end }}
+{{- end }}
+{{- range $domain, $spec := $domains }}
+{{- $settings := include "ingress.domain" (list $ $domain) | fromYaml }}
+{{- if $settings.owned }}
+{{- $baseName := include "ingress.domainName" (list $ $domain) }}
+{{- $issuer := $spec.issuer }}
+{{- if eq $spec.type "traefik" }}
+---
+apiVersion: cert-manager.io/v1
+kind: Certificate
+metadata:
+  name: {{ $baseName }}-tls
+spec:
+  secretName: {{ $baseName }}-tls
+  dnsNames:
+    - {{ $domain | quote }}
+  issuerRef:
+    name: {{ $issuer }}
+    kind: ClusterIssuer
+---
+apiVersion: traefik.io/v1alpha1
+kind: Middleware
+metadata:
+  name: {{ $baseName }}-redirect
+spec:
+  redirectScheme:
+    scheme: https
+    permanent: true
+---
+apiVersion: traefik.io/v1alpha1
+kind: IngressRoute
+metadata:
+  name: {{ $baseName }}-redirect
+  annotations:
+    kubernetes.io/ingress.class: "traefik"
+spec:
+  entryPoints:
+    - web
+  routes:
+    - match: Host(`{{ $domain }}`)
+      kind: Rule
+      middlewares:
+        - name: {{ $baseName }}-redirect
+      {{- /* never reached (the middleware redirects), but a route must name a service */}}
+      services:
+        - name: {{ $spec.service }}
+          port: {{ $spec.port }}
+{{- else if and (eq $spec.type "gateway") (not $spec.certificate) }}
+{{- /* Host covered by the shared gateway (its wildcard cert + automatic DNS): only the
+   http->https redirect, which the shared gateway does not do by itself */}}
+{{- $shared := ($.Values.xIngress | default dict).sharedGateway | default dict }}
+---
+apiVersion: gateway.networking.k8s.io/v1
+kind: HTTPRoute
+metadata:
+  name: {{ $baseName }}-redirect
+spec:
+  parentRefs:
+    - name: {{ $shared.name | default "traefik-gateway" }}
+      namespace: {{ $shared.namespace | default "kube-system" }}
+      sectionName: web
+  hostnames:
+    - {{ $domain | quote }}
+  rules:
+    - filters:
+        - type: RequestRedirect
+          requestRedirect:
+            scheme: https
+            statusCode: 301
+{{- else if eq $spec.type "gateway" }}
+---
+apiVersion: gateway.networking.k8s.io/v1
+kind: Gateway
+metadata:
+  name: {{ $baseName }}
+{{- if not $settings.tlsSecret }}
+  annotations:
+    cert-manager.io/cluster-issuer: {{ $issuer | quote }}
+{{- end }}
+spec:
+  gatewayClassName: {{ (($.Values.xIngress | default dict).gatewayClassName) | default "traefik" }}
+  listeners:
+    - name: web
+      protocol: HTTP
+      port: 8000
+      hostname: {{ $domain | quote }}
+    - name: websecure
+      protocol: HTTPS
+      port: 8443
+      hostname: {{ $domain | quote }}
+  {{- if $settings.namespace }}
+      allowedRoutes:
+        namespaces:
+          from: All
+  {{- end }}
+      tls:
+        mode: Terminate
+        certificateRefs:
+          - kind: Secret
+            name: {{ $settings.tlsSecret | default (printf "%s-tls" $baseName) }}
+---
+apiVersion: gateway.networking.k8s.io/v1
+kind: HTTPRoute
+metadata:
+  name: {{ $baseName }}-redirect
+spec:
+  parentRefs:
+    - name: {{ $baseName }}
+      sectionName: web
+  hostnames:
+    - {{ $domain | quote }}
+  rules:
+    - filters:
+        - type: RequestRedirect
+          requestRedirect:
+            scheme: https
+            statusCode: 301
+{{- with ($.Values.xIngress | default dict).dnsTarget }}
+---
+{{- /* Headless Service selecting no pods: only makes external-dns publish <domain> -> dnsTarget */}}
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ $baseName }}-dns
+  annotations:
+    external-dns.alpha.kubernetes.io/hostname: {{ $domain | quote }}
+    external-dns.alpha.kubernetes.io/target: {{ . | quote }}
+spec:
+  type: ClusterIP
+  clusterIP: None
+  ports:
+    - name: dns-anchor
+      port: 80
+      targetPort: 8080
+  selector:
+    app: nonexistent-dns-anchor-only
+{{- end }}
+{{- end }}
+{{- end }}{{- /*end owned*/}}
+{{- end }}

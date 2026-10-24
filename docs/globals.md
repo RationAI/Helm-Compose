@@ -98,6 +98,54 @@ xNetworkPolicy:
 
 When `enabled: false` (or omitted, treated as false), no NetworkPolicy is emitted. Only `kind: deployment` services with an `ingress` block produce a NetworkPolicy.
 
+## Choosing the ingress router
+
+`xIngress` is optional. Without it every `ingress:` block is an ingress-nginx `Ingress` issued by `letsencrypt-prod`, exactly as before:
+
+```yaml
+xIngress:
+  type: nginx                         # nginx (default) | nginx-traefik | traefik | gateway — per entry: ingress.type
+  legacyNginx: false                  # nginx-traefik only: also keep the legacy nginx Ingress (migration parallel run)
+  issuer: letsencrypt-gateway         # ClusterIssuer; default letsencrypt-prod (nginx) / letsencrypt-gateway (all others)
+  certificate: true                   # gateway type only: false = attach to the cluster's shared gateway, no own cert / Gateway
+  sharedGateway:                      # used when certificate is false
+    name: traefik-gateway             # default traefik-gateway
+    namespace: kube-system            # default kube-system
+  gatewayClassName: traefik           # gateway type only, default traefik
+  dnsTarget: kuba-lb.cloud.e-infra.cz # gateway: external-dns anchor per domain; traefik: target annotation on IngressRoutes
+  domains:                            # optional per-domain settings, keyed by domainname
+    app.example.com:
+      owner: core                     # xDeployment context whose release renders the per-domain resources
+      namespace: app-ns               # owner release namespace, when routes of other namespaces attach
+      tlsSecret: app-example-com      # gateway: serve an existing TLS secret, no cert-manager issuer
+```
+
+`issuer` applies to every type it is set for — when one release mixes nginx and traefik / gateway entries, leave it unset (the per-type defaults are right on CERIT, where `letsencrypt-prod` never issues behind Traefik) or override it per entry with `ingress.issuer`.
+
+Typical CERIT setups:
+
+- **Existing nginx services** (CERIT [migrate-nginx](https://docs.cerit.io/en/docs/kubernetes/expose/migrate-nginx) guide) — `type: nginx-traefik` with `legacyNginx: true`, switch the domain's CNAME to the Traefik load balancer, wait for DNS caches, then drop `legacyNginx`.
+- **kuba, single-label `*.dyn.cloud.e-infra.cz`** — the shared `traefik-gateway` holds a wildcard certificate and publishes DNS itself: `type: gateway`, `certificate: false`, no `dnsTarget`.
+- **kuba / kubas, own hostname** (multi-level dyn or custom FQDN) — own Gateway and certificate: `type: gateway` (`certificate` defaults to true), `dnsTarget` = the cluster's Traefik load balancer (`kuba-lb.cloud.e-infra.cz`, `kubas-lb.cloud.trusted.e-infra.cz`) unless the CNAME is managed by hand. The legacy nginx LB (`kuba-pub…`, `kubas-pub…`) does not serve Gateways.
+
+### One domain, several releases
+
+Per-domain resources (Gateway, Certificate, redirect, dns anchor) are rendered once per release. When several releases of an instance publish the same host (e.g. `core`, `apps`, `mds` all on the main domain), name an owner:
+
+```yaml
+xIngress:
+  type: gateway
+  domains:
+    app.example.com:
+      owner: core
+```
+
+Only the `core` release renders the domain's resources (even if it has no entry on that host); routes of the other releases attach to its Gateway `<core release>-<domain>`. Releases in other namespaces need `namespace` (adds `parentRefs.namespace` and `allowedRoutes: All` on the Gateway). For the traefik type the owner release must have an entry on the domain and all releases must share its namespace (IngressRoutes read the owner's TLS secret).
+
+`tlsSecret` lets a Gateway reuse the secret of the legacy nginx Ingress while DNS still points to the old load balancer (HTTP-01 for `letsencrypt-gateway` can only pass once it points to Traefik). It is not renewed by the Gateway — remove `tlsSecret` once DNS is switched so cert-manager issues `<base>-tls`.
+
+Migrating a whole instance is `type: nginx-traefik` (or `traefik`, `gateway`) here; a single service opts in with `ingress.type` on its entry. See [deployment.md](deployment.md#ingress-router-nginx-nginx-traefik-traefik-or-gateway) for what each type renders.
+
 ## Adding NO_PROXY entries
 
 The `env.noproxy` helper (see [recipes.md](recipes.md#building-a-no_proxy-list)) builds a comma-joined list from service references. You can add extra static entries that should always appear in the list:

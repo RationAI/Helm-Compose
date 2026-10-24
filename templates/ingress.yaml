@@ -29,16 +29,183 @@ spec:
     - Ingress
 ---
 {{- end }}
+{{- $ingressType := include "ingress.type" (list $ $contextKey) }}
+{{- $servicePort := include "utils.httpPort" (list $ $contextKey "service") }}
+{{- /* pathprefix / exactpath normalised to lists for the traefik and gateway routers */}}
+{{- $prefixes := list }}
+{{- if (kindIs "slice" $context.ingress.pathprefix) }}
+  {{- $prefixes = $context.ingress.pathprefix }}
+{{- else if $context.ingress.pathprefix }}
+  {{- $prefixes = list $context.ingress.pathprefix }}
+{{- end }}
+{{- $exacts := list }}
+{{- if (kindIs "slice" $context.ingress.exactpath) }}
+  {{- $exacts = $context.ingress.exactpath }}
+{{- else if $context.ingress.exactpath }}
+  {{- $exacts = list $context.ingress.exactpath }}
+{{- end }}
+{{- if or (eq $ingressType "nginx") (eq $ingressType "nginx-traefik") }}
+{{- /* nginx-traefik: the same Ingress for CERIT's Traefik ingress-nginx compatibility class, named
+   <resolve>-traefik. With ingress.legacyNginx the legacy nginx Ingress <resolve> is kept beside it,
+   so both run in parallel until DNS points to the Traefik load balancer (CERIT migrate-nginx guide). */}}
+{{- $legacy := or (eq $ingressType "nginx") (include "ingress.flag" (list $ $contextKey "legacyNginx" false)) }}
+{{- if $legacy }}
+{{ include "ingress.nginxIngress" (dict "root" $ "contextKey" $contextKey "class" "nginx" "name" $contextNamespace "stripPrefix" $stripPrefix) }}
+{{- end }}
+{{- if eq $ingressType "nginx-traefik" }}
+{{- if $legacy }}
+---
+{{- end }}
+{{ include "ingress.nginxIngress" (dict "root" $ "contextKey" $contextKey "class" "nginx-traefik" "name" (printf "%s-traefik" $contextNamespace) "stripPrefix" $stripPrefix) }}
+{{- end }}
+{{- else if eq $ingressType "traefik" }}
+{{- /* Traefik IngressRoute on the websecure entrypoint. TLS secret, Certificate and the
+   http->https redirect are per domain, rendered once in ingress-domains.yaml. */}}
+{{- $prefixMatch := list }}
+{{- range $path := $prefixes }}
+  {{- $prefixMatch = append $prefixMatch (printf "PathPrefix(`%s`)" $path) }}
+{{- end }}
+{{- $exactMatch := list }}
+{{- range $path := $exacts }}
+  {{- $exactMatch = append $exactMatch (printf "Path(`%s`)" $path) }}
+{{- end }}
+{{- if $stripPrefix }}
+apiVersion: traefik.io/v1alpha1
+kind: Middleware
+metadata:
+  name: {{ $contextNamespace }}-strip-prefix
+spec:
+  stripPrefix:
+    prefixes:
+{{- range $path := $prefixes }}
+      - {{ $path | quote }}
+{{- end }}
+---
+{{- end }}
+apiVersion: traefik.io/v1alpha1
+kind: IngressRoute
+metadata:
+  name: {{ $contextNamespace }}
+  annotations:
+    kubernetes.io/ingress.class: "traefik"
+{{- with ($.Values.xIngress | default dict).dnsTarget }}
+    external-dns.alpha.kubernetes.io/target: {{ . | quote }}
+{{- end }}
+{{- range $key, $value := $context.ingress.annotations }}
+    {{ $key }}: {{ printf "%v" $value | quote }}
+{{- end }}
+spec:
+  entryPoints:
+    - websecure
+  routes:
+{{- if $prefixMatch }}
+    - match: Host(`{{ $context.ingress.domainname }}`) && ({{ join " || " $prefixMatch }})
+      kind: Rule
+  {{- if $stripPrefix }}
+      middlewares:
+        - name: {{ $contextNamespace }}-strip-prefix
+  {{- end }}
+      services:
+        - name: {{ $contextNamespace }}
+          port: {{ $servicePort }}
+{{- end }}
+{{- if $exactMatch }}
+    - match: Host(`{{ $context.ingress.domainname }}`) && ({{ join " || " $exactMatch }})
+      kind: Rule
+      services:
+        - name: {{ $contextNamespace }}
+          port: {{ $servicePort }}
+{{- end }}
+  tls:
+    secretName: {{ include "ingress.domainName" (list $ $context.ingress.domainname) }}-tls
+{{- else if eq $ingressType "gateway" }}
+{{- /* Gateway API HTTPRoute attached to the per-domain Gateway rendered in ingress-domains.yaml,
+   or to the cluster's shared gateway when the entry needs no own certificate. */}}
+apiVersion: gateway.networking.k8s.io/v1
+kind: HTTPRoute
+metadata:
+  name: {{ $contextNamespace }}
+{{- with $context.ingress.annotations }}
+  annotations:
+  {{- range $key, $value := . }}
+    {{ $key }}: {{ printf "%v" $value | quote }}
+  {{- end }}
+{{- end }}
+spec:
+  parentRefs:
+{{- if include "ingress.certificate" (list $ $contextKey) }}
+    - name: {{ include "ingress.domainName" (list $ $context.ingress.domainname) }}
+  {{- with (include "ingress.domain" (list $ $context.ingress.domainname) | fromYaml).namespace }}
+      namespace: {{ . }}
+  {{- end }}
+{{- else }}
+  {{- $shared := ($.Values.xIngress | default dict).sharedGateway | default dict }}
+    - name: {{ $shared.name | default "traefik-gateway" }}
+      namespace: {{ $shared.namespace | default "kube-system" }}
+{{- end }}
+      sectionName: websecure
+  hostnames:
+    - {{ $context.ingress.domainname | quote }}
+  rules:
+{{- range $path := $prefixes }}
+    - matches:
+        - path:
+            type: PathPrefix
+            value: {{ $path | quote }}
+  {{- if $stripPrefix }}
+      filters:
+        - type: URLRewrite
+          urlRewrite:
+            path:
+              type: ReplacePrefixMatch
+              replacePrefixMatch: /
+  {{- end }}
+      backendRefs:
+        - name: {{ $contextNamespace }}
+          port: {{ $servicePort }}
+{{- end }}
+{{- range $path := $exacts }}
+    - matches:
+        - path:
+            type: Exact
+            value: {{ $path | quote }}
+      backendRefs:
+        - name: {{ $contextNamespace }}
+          port: {{ $servicePort }}
+{{- end }}
+{{- end }}{{- /*end ingress type*/ -}}
+{{- end }}{{- /*end test kind service*/ -}}
+{{- end }}{{- /*end if kind*/ -}}
+{{- end }}
+
+
+{{- define "ingress.nginxIngress" -}}
+{{- /*
+  USAGE:
+    include "ingress.nginxIngress" (dict "root" $ "contextKey" [service-name] "class" nginx|nginx-traefik
+                                         "name" [Ingress name] "stripPrefix" [bool])
+    RETURNS: networking.k8s.io/v1 Ingress of the entry for the given ingress class
+*/}}
+{{- $ := .root }}
+{{- $contextKey := .contextKey }}
+{{- $class := .class }}
+{{- $name := .name }}
+{{- $stripPrefix := .stripPrefix }}
+{{- $context := index $.Values $contextKey }}
+{{- $contextNamespace := include "namespace.resolve" (list $ "YAML template: ingress" $contextKey) }}
 {{- /* Chart-wide defaults, then this entry's ingress.annotations, which overwrite
    them. A set shared by several ingresses is a YAML anchor in the values file
    merged in with `<<: *anchor` — same idiom as xEnvGlobal. */}}
 {{- $annotations := dict
-      "kubernetes.io/ingress.class" "nginx"
+      "kubernetes.io/ingress.class" $class
       "kubernetes.io/tls-acme" "true"
-      "cert-manager.io/cluster-issuer" "letsencrypt-prod"
-      "nginx.ingress.kubernetes.io/proxy-body-size" "50000m"
-      "nginx.ingress.kubernetes.io/proxy-buffer-size" "8k"
-      "nginx.org/client-max-body-size" "50000m" }}
+      "cert-manager.io/cluster-issuer" (include "ingress.issuer" (list $ $class $contextKey))
+      "nginx.ingress.kubernetes.io/proxy-buffer-size" "8k" }}
+{{- /* body-size keys do nothing behind Traefik (no limit there), so only the legacy class gets them */}}
+{{- if eq $class "nginx" }}
+  {{- $_ := set $annotations "nginx.ingress.kubernetes.io/proxy-body-size" "50000m" }}
+  {{- $_ := set $annotations "nginx.org/client-max-body-size" "50000m" }}
+{{- end }}
 {{- if $stripPrefix }}
   {{- $_ := set $annotations "nginx.ingress.kubernetes.io/use-regex" "true" }}
   {{- $_ := set $annotations "nginx.ingress.kubernetes.io/rewrite-target" "/$2" }}
@@ -49,12 +216,15 @@ spec:
 apiVersion: networking.k8s.io/v1
 kind: Ingress
 metadata:
-  name: {{ $contextNamespace }}
+  name: {{ $name }}
   annotations:
 {{- range $key, $value := $annotations }}
     {{ $key }}: {{ $value | quote }}
 {{- end }}
 spec:
+{{- if ne $class "nginx" }}
+  ingressClassName: {{ $class }}
+{{- end }}
   tls:
   - hosts:
       - {{ $context.ingress.domainname | quote }}
@@ -111,6 +281,4 @@ spec:
               port:
                 number: {{ include "utils.httpPort" (list $ $contextKey "service") }}
 {{- end }}
-{{- end }}{{- /*end test kind service*/ -}}
-{{- end }}{{- /*end if kind*/ -}}
-{{- end }}
+{{- end -}}

@@ -37,7 +37,8 @@ helm-compose/
 └── templates/
     ├── _helpers.tpl            # helper functions (the dynamic-value layer)
     ├── deployment.yaml         # Service + Deployment (kinds: deployment, ballancer)
-    ├── ingress.yaml            # NetworkPolicy + Ingress (for kind: deployment with .ingress)
+    ├── ingress.yaml            # NetworkPolicy + Ingress / IngressRoute / HTTPRoute (for kind: deployment with .ingress)
+    ├── ingress-domains.yaml    # per-domain Certificate / Gateway / redirect / dns anchor (traefik + gateway ingress types)
     ├── pvc.yaml                # PersistentVolumeClaim (kind: pvc)
     ├── configmap.yaml          # ConfigMap (kind: configmap)
     ├── secret.yaml             # Secret (kind: secret)
@@ -64,6 +65,7 @@ Every instance values file declares a set of `x*` globals plus a flat map of nam
 | `xEnvGlobal` | map | Anchor for shared env (proxy etc.). Reference via `<<: *global-env` inside service `env:` blocks. |
 | `xWaitDependencyImage` | string | Image used by the `awaitEnv` init container in deployments (must respond 200 on a URL). |
 | `xNetworkPolicy` | `{enabled: bool, name: string}` | If enabled, ingress.yaml emits a NetworkPolicy restricting ingress traffic to the named namespace. |
+| `xIngress` | optional map `{type, legacyNginx, issuer, certificate, sharedGateway, gatewayClassName, dnsTarget, domains}` | Defaults for every `ingress` block. `type`: `nginx` (default) \| `nginx-traefik` \| `traefik` \| `gateway`, overridden per entry by `ingress.type`. `legacyNginx`: nginx-traefik also keeps the legacy nginx Ingress (parallel run). `domains.<host>`: `{owner: <context>, namespace, tlsSecret}` — only the owner context's release renders the per-domain resources, other releases attach to them. `issuer`: cert-manager ClusterIssuer for all types (default `letsencrypt-prod` for nginx, `letsencrypt-gateway` otherwise), overridden per entry by `ingress.issuer`. `certificate`: default true; false = gateway entries attach to `sharedGateway` (`{name, namespace}`, default `traefik-gateway` / `kube-system`) with no own Gateway / cert / dns anchor. `gatewayClassName`: default `traefik`. `dnsTarget`: if set, each own-Gateway domain gets an external-dns anchor Service pointing there and traefik IngressRoutes get the external-dns target annotation. |
 | `xAdditionalNoProxy` | list of strings | Folded into the comma-joined value produced by `env.noproxy`. |
 | `xGlobalUser` / `xGlobalGroup` / `xGlobalFsGroup` | int | Pod securityContext defaults: 1000 / 1000 / 1002. Overridable per-service via `pod.user` / `pod.group` / `pod.fsGroup`. |
 
@@ -129,6 +131,13 @@ Invocation pattern is always `include "name" (list $ arg1 arg2 ...)`. The first 
 | `utils.httpPort` | `serviceKey, portType` | `utils.namedPort` with `portName="http"`; `portType` is `pod` or `service` |
 | `utils.namedPort` | `serviceKey, portName, portType` | Numeric port. Supports both `port + pod.targetPort` (single HTTP) and `ports: {name: ...}` forms |
 | `utils.mapKeys` | `<map>` (single arg, not a list) | Serialised list of keys, or empty list |
+| `ingress.type` | `serviceKey` | `nginx` / `nginx-traefik` / `traefik` / `gateway`: entry `ingress.type`, else `xIngress.type`, else `nginx`. **Fails** on any other value. |
+| `ingress.issuer` | `ingressType`, optional `serviceKey` | ClusterIssuer name: entry `ingress.issuer`, else `xIngress.issuer`, else `letsencrypt-prod` (nginx) / `letsencrypt-gateway` (traefik, gateway). |
+| `ingress.flag` | `serviceKey, option, default` | `"true"` or `""`: entry `ingress.<option>`, else `xIngress.<option>`, else default (presence-checked). |
+| `ingress.certificate` | `serviceKey` | `ingress.flag` for `certificate`, default true. Only the gateway type reads it. |
+| `ingress.domain` | `domainname` | YAML (use `fromYaml`): `xIngress.domains.<domain>` plus `release` (owner context's release, else current) and `owned`. **Fails** on an owner that is not an `xDeployment` context. |
+| `ingress.nginxIngress` | dict `{root, contextKey, class, name, stripPrefix}` | One `Ingress` of an entry for class `nginx` or `nginx-traefik` (defined in `ingress.yaml`). |
+| `ingress.domainName` | `domainname` | `<owner release or current release>-<domain with .→->` truncated to 59 chars — base name of the per-domain resources in `ingress-domains.yaml` (suffixes `-tls`, `-redirect`, `-dns`; the Gateway takes the bare name). |
 
 ### Gating & resolution
 
@@ -207,11 +216,24 @@ Whichever form is used, the port named `http` is what the `ingress` backend, the
 
 | Field | Notes |
 |---|---|
-| `domainname` | TLS host. TLS secret name = `domainname` with `.`→`-`. cert-manager issuer `letsencrypt-prod`. |
-| `pathprefix` | String or list. If not `/` and not `prefixIgnore`, regex rewrite `<path>(/\|$)(.*)` → `/$2`. List form picks shortest for `uri.frontend` composition. |
-| `exactpath` | String or list. Emitted as `pathType: Exact` rules. |
-| `prefixIgnore` | If truthy, disables the regex rewrite (the upstream serves the prefix itself). |
-| `annotations` | Map merged over the chart defaults, overwriting them on key collision. Values are stringified — quote numbers. Share a set across ingresses with a YAML anchor (`<<: *anchor`), not a global. Use for `proxy-read-timeout` / `proxy-send-timeout` on long uploads and websockets; ingress-nginx defaults to 60s and returns 504 past it. |
+| `legacyNginx` | nginx-traefik only: also render the legacy `nginx` Ingress `<resolve>` (migration parallel run). Resolved by `ingress.flag`. |
+| `type` | `nginx` \| `nginx-traefik` \| `traefik` \| `gateway`; default from `xIngress.type`, else `nginx` (resolved by `ingress.type`). |
+| `certificate` | gateway only: false attaches the HTTPRoute to the shared gateway (no own Gateway / cert). Resolved by `ingress.certificate`. |
+| `issuer` | Per-entry ClusterIssuer, wins over `xIngress.issuer`. |
+| `domainname` | TLS host. nginx: TLS secret name = `domainname` with `.`→`-`, issued by the cert-manager ingress shim. traefik / gateway: secret `<ingress.domainName>-tls`, shared by all entries on that domain in the release. Issuer from `ingress.issuer`. |
+| `pathprefix` | String or list. If not `/` and not `prefixIgnore`, the prefix is stripped: nginx regex rewrite `<path>(/\|$)(.*)` → `/$2`, traefik `stripPrefix` Middleware `<resolve>-strip-prefix`, gateway `URLRewrite` `ReplacePrefixMatch: /`. List form picks shortest for `uri.frontend` composition. |
+| `exactpath` | String or list. Emitted as `pathType: Exact` rules (traefik `Path(...)`, gateway `Exact` match). Never stripped. |
+| `prefixIgnore` | If truthy, disables the prefix strip (the upstream serves the prefix itself). |
+| `annotations` | nginx: map merged over the chart defaults, overwriting them on key collision. traefik / gateway: copied onto the IngressRoute / HTTPRoute metadata (no defaults; nginx keys have no effect there). Values are stringified — quote numbers. Share a set across ingresses with a YAML anchor (`<<: *anchor`), not a global. Use for `proxy-read-timeout` / `proxy-send-timeout` on long uploads and websockets; ingress-nginx defaults to 60s and returns 504 past it. |
+
+Per ingress type, `ingress.yaml` renders (NetworkPolicy is common to all):
+
+- **nginx** — `Ingress` `<resolve>` (unchanged from 1.0.x).
+- **nginx-traefik** — `Ingress` `<resolve>-traefik` with `ingressClassName` / class annotation `nginx-traefik`, issuer `letsencrypt-gateway`, no body-size annotations; plus the nginx `Ingress` `<resolve>` when `legacyNginx`.
+- **traefik** — `IngressRoute` `<resolve>` on entrypoint `websecure` (`kubernetes.io/ingress.class: traefik`), plus `Middleware` `<resolve>-strip-prefix` when stripping.
+- **gateway** — `HTTPRoute` `<resolve>` with `parentRefs` = the per-domain Gateway (or `xIngress.sharedGateway` when `certificate` is false), `sectionName: websecure`.
+
+`ingress-domains.yaml` collects the domains of all traefik / gateway entries of the release and renders, once per domain (names from `ingress.domainName`): traefik → `Certificate` + `Middleware` redirectScheme + web `IngressRoute` `-redirect` (backend = first entry seen on that domain, never reached); gateway → `Gateway` (listeners `web` :8000 / `websecure` :8443, `cert-manager.io/cluster-issuer` annotation, TLS secret `-tls`) + `HTTPRoute` `-redirect` (RequestRedirect https 301) + headless `Service` `-dns` (external-dns `hostname` / `target`) when `xIngress.dnsTarget` is set. Domains in `xIngress.domains` with an `owner` are rendered only by the owner context's release, which also renders owned gateway domains it has no entry on; Gateway uses `tlsSecret` (no issuer annotation) when set and `allowedRoutes: All` when `namespace` is set. A gateway domain with `certificate: false` gets only the `-redirect` HTTPRoute, attached to the shared gateway's `web` listener. A domain served by both traefik and gateway entries, or whose entries disagree on `certificate` or `issuer`, **fails**. These per-domain resources are the one place resource names do not come from `namespace.resolve` — they belong to a domain, not a service entry.
 
 `api` (top-level on the entry, optional): map of `<apiKey> → <path>` consumed by `uri.internal` / `uri.frontend` to compose URLs for declared endpoints (`health`, `metrics`, etc.).
 
@@ -293,7 +315,8 @@ Head exposes ports 6379 (gcs-server), 8265 (dashboard), 10001 (client), 8000 (se
 ## 7. Conventions & invariants
 
 - Every template file begins with the gating block shown in §6. Don't iterate `.Values` without it.
-- `metadata.name` is always the value returned by `namespace.resolve`. The single exception is the `-secret` / `-postgres` / `-postgres-app` suffix — add it after the resolved name, mirroring `secret.yaml:11` and `postgres-database.yaml:11`.
+- `metadata.name` is always the value returned by `namespace.resolve`. The exceptions are the `-secret` / `-postgres` / `-postgres-app` suffix — add it after the resolved name, mirroring `secret.yaml:11` and `postgres-database.yaml:11` — and the per-domain resources of `ingress-domains.yaml`, which are named by `ingress.domainName`.
+- A new ingress router type touches `ingress.type` (allowed list), `ingress.issuer` (default), the type branch in `ingress.yaml` and, if it needs per-domain resources, `ingress-domains.yaml`.
 - Anchors for shared blocks (`<<: *global-env`, `<<: *global-storage`) are how instance files compose. Preserve them when editing examples — inlining the merged form makes the instance harder to read and easier to drift.
 - `exactName` is **presence-based**. Writing `exactName: false` still disables the prefix. If you mean "use the prefix", omit the key.
 - `env:` value handling is reimplemented identically in `deployment.yaml`, `ray.yaml`, `model-service.yaml`, and `secret.yaml`. If you change the `{function, args}` calling convention, update all four.

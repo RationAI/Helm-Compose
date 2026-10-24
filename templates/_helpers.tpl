@@ -257,6 +257,132 @@ value: {{ $url }}
 
 
 
+{{- define "ingress.type" -}}
+{{- /*
+  USAGE:
+    include "ingress.type" (list . [service-name-in-values.yaml])
+    RETURNS: router that publishes the service's ingress block: nginx | nginx-traefik | traefik | gateway
+             entry `ingress.type` wins over global `xIngress.type`, default nginx
+*/}}
+{{- $ := index . 0 }}
+{{- $serviceKey := index . 1 | trim }}
+{{- $values := index $.Values $serviceKey }}
+{{- $type := "nginx" }}
+{{- with $.Values.xIngress }}{{- with .type }}{{- $type = . }}{{- end }}{{- end }}
+{{- with $values.ingress }}{{- with .type }}{{- $type = . }}{{- end }}{{- end }}
+{{- if not (has $type (list "nginx" "nginx-traefik" "traefik" "gateway")) }}
+  {{- fail (printf "['ingress.type'] invalid ingress type '%s' in '%s' - must be one of nginx, nginx-traefik, traefik, gateway (ingress.type or xIngress.type)!" $type $serviceKey) }}
+{{- end }}
+{{- $type -}}
+{{- end -}}
+
+
+
+{{- define "ingress.issuer" -}}
+{{- /*
+  USAGE:
+    include "ingress.issuer" (list . [ingress-type] [service-name-in-values.yaml, optional])
+    RETURNS: cert-manager ClusterIssuer name: entry `ingress.issuer`, else xIngress.issuer,
+             else letsencrypt-prod for nginx, letsencrypt-gateway for nginx-traefik / traefik / gateway
+*/}}
+{{- $ := index . 0 }}
+{{- $type := index . 1 | trim }}
+{{- $serviceKey := "" }}
+{{- if gt (len .) 2 }}
+  {{- $serviceKey = index . 2 | trim }}
+{{- end }}
+{{- $issuer := "letsencrypt-gateway" }}
+{{- if eq $type "nginx" }}
+  {{- $issuer = "letsencrypt-prod" }}
+{{- end }}
+{{- with $.Values.xIngress }}{{- with .issuer }}{{- $issuer = . }}{{- end }}{{- end }}
+{{- if $serviceKey }}
+  {{- with (index $.Values $serviceKey).ingress }}{{- with .issuer }}{{- $issuer = . }}{{- end }}{{- end }}
+{{- end }}
+{{- $issuer -}}
+{{- end -}}
+
+
+
+{{- define "ingress.flag" -}}
+{{- /*
+  USAGE:
+    include "ingress.flag" (list . [service-name-in-values.yaml] [option-name] [default-bool])
+    RETURNS: "true" or "" for a boolean ingress option: entry `ingress.<option>` wins over
+             global `xIngress.<option>`, else the default (presence-checked, so false overrides)
+*/}}
+{{- $ := index . 0 }}
+{{- $serviceKey := index . 1 | trim }}
+{{- $option := index . 2 | trim }}
+{{- $flag := index . 3 }}
+{{- $values := index $.Values $serviceKey }}
+{{- with $.Values.xIngress }}{{- if hasKey . $option }}{{- $flag = index . $option }}{{- end }}{{- end }}
+{{- with $values.ingress }}{{- if hasKey . $option }}{{- $flag = index . $option }}{{- end }}{{- end }}
+{{- if $flag }}true{{- end -}}
+{{- end -}}
+
+
+
+{{- define "ingress.certificate" -}}
+{{- /*
+  USAGE:
+    include "ingress.certificate" (list . [service-name-in-values.yaml])
+    RETURNS: "true" when the gateway router issues its own certificate for the host,
+             "" when the cluster's shared gateway already covers it
+             (e.g. single-label *.dyn.cloud.e-infra.cz on kuba)
+             entry `ingress.certificate` wins over global `xIngress.certificate`, default true;
+             other router types ignore it
+*/}}
+{{- include "ingress.flag" (list (index . 0) (index . 1) "certificate" true) -}}
+{{- end -}}
+
+
+
+{{- define "ingress.domain" -}}
+{{- /*
+  USAGE:
+    include "ingress.domain" (list . [domainname]) | fromYaml
+    RETURNS: settings of the domain from `xIngress.domains.<domainname>` with resolved
+             `release` (release that renders the per-domain resources: the owner context's release,
+             else the current one) and `owned` ("true" when this release renders them)
+*/}}
+{{- $ := index . 0 }}
+{{- $domain := index . 1 | trim }}
+{{- $spec := dict }}
+{{- with ($.Values.xIngress | default dict).domains }}
+  {{- with index . $domain }}{{- $spec = deepCopy . }}{{- end }}
+{{- end }}
+{{- $release := $.Release.Name }}
+{{- with $spec.owner }}
+  {{- $release = index $.Values.xDeployment . }}
+  {{- if not $release }}
+    {{- fail (printf "['ingress.domain'] xIngress.domains.%s.owner '%s' is not a context of xDeployment!" $domain .) }}
+  {{- end }}
+{{- end }}
+{{- $_ := set $spec "release" $release }}
+{{- $_ := set $spec "owned" (eq $release $.Release.Name) }}
+{{- toYaml $spec -}}
+{{- end -}}
+
+
+
+{{- define "ingress.domainName" -}}
+{{- /*
+  USAGE:
+    include "ingress.domainName" (list . [domainname])
+    RETURNS: base name for per-domain traefik / gateway resources
+             (Certificate + TLS secret, Gateway, redirect route, dns anchor): <release>-<domain with . -> ->
+             where release is the domain owner's (xIngress.domains.<domain>.owner), else the current one;
+             truncated to 59 chars so the longest suffix on a Service (-dns) stays within 63
+*/}}
+{{- $ := index . 0 }}
+{{- $domain := index . 1 | trim }}
+{{- $release := (include "ingress.domain" (list $ $domain) | fromYaml).release }}
+{{- printf "%s-%s" $release ($domain | replace "." "-") | trunc 59 | trimSuffix "-" -}}
+{{- end -}}
+
+
+
 {{- define "env.secret" -}}
 {{- /* 
   USAGE:
