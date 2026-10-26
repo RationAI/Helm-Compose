@@ -109,15 +109,26 @@ spec:
             scheme: https
             statusCode: 301
 {{- else if eq $spec.type "gateway" }}
+{{- /* explicit Certificate, not the cert-manager gateway shim: the shim is not enabled on CERIT clusters */}}
+{{- if not $settings.tlsSecret }}
+---
+apiVersion: cert-manager.io/v1
+kind: Certificate
+metadata:
+  name: {{ $baseName }}-tls
+spec:
+  secretName: {{ $baseName }}-tls
+  dnsNames:
+    - {{ $domain | quote }}
+  issuerRef:
+    name: {{ $issuer }}
+    kind: ClusterIssuer
+{{- end }}
 ---
 apiVersion: gateway.networking.k8s.io/v1
 kind: Gateway
 metadata:
   name: {{ $baseName }}
-{{- if not $settings.tlsSecret }}
-  annotations:
-    cert-manager.io/cluster-issuer: {{ $issuer | quote }}
-{{- end }}
 spec:
   gatewayClassName: {{ (($.Values.xIngress | default dict).gatewayClassName) | default "traefik" }}
   listeners:
