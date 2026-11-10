@@ -118,7 +118,7 @@ The full helper catalogue is in [recipes.md](recipes.md). The same `env:` block 
 
 ## Mounting volumes
 
-Use `pod.pvc` — a list of `{name, target, mount, subPath?}`. The `target` is the service-key of another entry in this values file. The chart looks at the target's `kind` and emits the right `volumes:` entry:
+Use `pod.pvc` — a list of `{name, target, mount, subPath?, readOnly?, medium?, sizeLimit?}`. The `target` is the service-key of another entry in this values file. The chart looks at the target's `kind` and emits the right `volumes:` entry:
 
 ```yaml
 api:
@@ -133,6 +133,10 @@ api:
         target: appConfig        # entry with kind: configmap
         mount: /etc/app
         subPath: config.yaml     # mount a single file
+      - name: archive
+        target: s3Archive        # entry with kind: pvc
+        mount: /archive
+        readOnly: true           # read-only mount, no fsGroup chown (see below)
       - name: scratch
         mount: /tmp/scratch      # no target → emptyDir
       - name: dshm
@@ -142,6 +146,8 @@ api:
 ```
 
 `subPath` is optional. Duplicate `name`s across the list are deduplicated automatically (useful when `init` and `pod` share a volume). Targets that are neither `pvc` nor `configmap` cause a render-time failure.
+
+`readOnly: true` mounts the volume read-only: it sets `readOnly` on the container's volumeMount and, for `pvc` targets, on the `persistentVolumeClaim` source too (the first entry wins when a `name` repeats). Besides preventing writes, the volume-source flag makes kubelet skip the recursive `fsGroup` ownership change on CSI volumes. Every pod gets `fsGroup` + `fsGroupChangePolicy: OnRootMismatch`, and on mounts whose root never takes the group (S3 buckets, foreign NFS exports) kubelet re-walks every file on each pod start — visible as `VolumePermissionChangeInProgress` events and pods stuck in `ContainerCreating`. Mark such mounts `readOnly` whenever the app does not write to them. The same field works on `init.pvc` entries (mount only; the volume source comes from `pod.pvc`).
 
 A `target`-less entry is an `emptyDir`. By default it is disk-backed and unbounded; add `medium: Memory` to make it a RAM-backed tmpfs and/or `sizeLimit` to cap it. The common case is `/dev/shm` for workloads that need a large shared-memory segment (the Kubernetes equivalent of Docker's `ipc: host` / `--shm-size`), e.g. vLLM inter-GPU IPC buffers.
 

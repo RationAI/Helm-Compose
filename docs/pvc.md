@@ -67,9 +67,10 @@ api:
         target: sharedData   # service-key of the pvc entry
         mount: /data
         subPath: api         # optional — mount a subdirectory
+        readOnly: true       # optional — read-only mount, skips the fsGroup chown walk
 ```
 
-`name` is the volume name inside the pod spec; `target` is the values-file key of the `pvc` entry; `mount` is the in-container path. The chart figures out the underlying claim name (the resolved one, or `existingClaim` if set).
+`name` is the volume name inside the pod spec; `target` is the values-file key of the `pvc` entry; `mount` is the in-container path. The chart figures out the underlying claim name (the resolved one, or `existingClaim` if set). Set `readOnly: true` for large read-only claims (S3, shared archives) — see [deployment.md](deployment.md#mounting-volumes) for why it speeds up pod start.
 
 ## See also
 

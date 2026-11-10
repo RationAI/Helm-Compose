@@ -167,6 +167,9 @@ spec:
           {{- if $vol.subPath }}
           subPath: {{ $vol.subPath }}
           {{- end }}
+          {{- if $vol.readOnly }}
+          readOnly: true
+          {{- end }}
         {{- end }}
 {{- end }}
         securityContext:
@@ -330,6 +333,9 @@ spec:
   {{- if $vol.subPath }}
           subPath: {{ $vol.subPath }}
   {{- end }}
+  {{- if $vol.readOnly }}
+          readOnly: true
+  {{- end }}
 {{- end }}
       volumes:
 {{- $seen := dict -}}
@@ -359,8 +365,12 @@ spec:
         {{- $mountTarget := index $.Values $vol.target }}
           {{- if or (not $mountTarget) (eq $mountTarget.kind "pvc")  }}
         - name: {{ $vol.name }}
-          persistentVolumeClaim: 
+          persistentVolumeClaim:
             claimName: {{ $pvcName }}
+            {{- /* readOnly also makes kubelet skip the recursive fsGroup chown on CSI volumes */}}
+            {{- if $vol.readOnly }}
+            readOnly: true
+            {{- end }}
           {{- else if eq $mountTarget.kind "configmap" }}
         - name: {{ $vol.name }}
           configMap:
