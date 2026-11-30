@@ -1,3 +1,11 @@
+## Unreleased
+
+**Breaking:** pods no longer get `fsGroup: 1002` by default. `fsGroup` (and
+`fsGroupChangePolicy: OnRootMismatch`) is rendered only when `xGlobalFsGroup` or
+`pod.fsGroup` is set, so kubelet no longer changes the group of every writable volume to an
+implicit 1002. Files that relied on it set `xGlobalFsGroup: 1002` to render as before.
+Removed the unused `$defaultFsGroup` from `templates/ray.yaml`.
+
 ## 1.1.0
 
 An `ingress` block can now be published through Traefik or the Gateway API, not only

@@ -7,7 +7,6 @@
 
 {{- $defaultUser := default 1000 $.Values.xGlobalUser }}
 {{- $defaultGroup := default 1000 $.Values.xGlobalGroup }}
-{{- $defaultFsGroup := default 1002 $.Values.xGlobalFsGroup }}
 
 apiVersion: ray.io/v1
 kind: RayService

@@ -67,7 +67,7 @@ Every instance values file declares a set of `x*` globals plus a flat map of nam
 | `xNetworkPolicy` | `{enabled: bool, name: string}` | If enabled, ingress.yaml emits a NetworkPolicy restricting ingress traffic to the named namespace. |
 | `xIngress` | optional map `{type, legacyNginx, issuer, certificate, sharedGateway, gatewayClassName, dnsTarget, domains}` | Defaults for every `ingress` block. `type`: `nginx` (default) \| `nginx-traefik` \| `traefik` \| `gateway`, overridden per entry by `ingress.type`. `legacyNginx`: nginx-traefik also keeps the legacy nginx Ingress (parallel run). `domains.<host>`: `{owner: <context>, namespace, tlsSecret}` — only the owner context's release renders the per-domain resources, other releases attach to them. `issuer`: cert-manager ClusterIssuer for all types (default `letsencrypt-prod` for nginx, `letsencrypt-gateway` otherwise), overridden per entry by `ingress.issuer`. `certificate`: default true; false = gateway entries attach to `sharedGateway` (`{name, namespace}`, default `traefik-gateway` / `kube-system`) with no own Gateway / cert / dns anchor. `gatewayClassName`: default `traefik`. `dnsTarget`: if set, each own-Gateway domain gets an external-dns anchor Service pointing there and traefik IngressRoutes get the external-dns target annotation. |
 | `xAdditionalNoProxy` | list of strings | Folded into the comma-joined value produced by `env.noproxy`. |
-| `xGlobalUser` / `xGlobalGroup` / `xGlobalFsGroup` | int | Pod securityContext defaults: 1000 / 1000 / 1002. Overridable per-service via `pod.user` / `pod.group` / `pod.fsGroup`. |
+| `xGlobalUser` / `xGlobalGroup` / `xGlobalFsGroup` | int | Pod securityContext defaults: 1000 / 1000 / none. Overridable per-service via `pod.user` / `pod.group` / `pod.fsGroup`. `fsGroup` (+ `fsGroupChangePolicy: OnRootMismatch`) is rendered only when `xGlobalFsGroup` or `pod.fsGroup` is set. |
 
 **Keep in sync:** `_helpers.tpl` (`namespace.resolve`, `namespace.validNamespaceKind`), `example.yaml`, `docs/globals.md`, `templates/deployment.yaml`, `templates/ingress.yaml`.
 
@@ -237,7 +237,7 @@ Per ingress type, `ingress.yaml` renders (NetworkPolicy is common to all):
 
 `api` (top-level on the entry, optional): map of `<apiKey> → <path>` consumed by `uri.internal` / `uri.frontend` to compose URLs for declared endpoints (`health`, `metrics`, etc.).
 
-**Defaults (security context):** `runAsNonRoot: true`, `seccompProfile: RuntimeDefault`, `fsGroupChangePolicy: OnRootMismatch`, `allowPrivilegeEscalation: false`, `capabilities.drop: [ALL]`, `privileged: false`. Do not loosen these for a single service without a comment in the instance file justifying it.
+**Defaults (security context):** `runAsNonRoot: true`, `seccompProfile: RuntimeDefault`, `fsGroupChangePolicy: OnRootMismatch` (only with an fsGroup), `allowPrivilegeEscalation: false`, `capabilities.drop: [ALL]`, `privileged: false`. Do not loosen these for a single service without a comment in the instance file justifying it.
 
 **`ballancer` extras:** `ipv6: dual` → `ipFamilyPolicy: PreferDualStack`. `ipv6: only` → `IPv6` only. Otherwise IPv4 SingleStack.
 

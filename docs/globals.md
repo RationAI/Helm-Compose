@@ -158,7 +158,7 @@ xAdditionalNoProxy:
 
 ## Adding security defaults
 
-Pods get sensible security context defaults: `runAsNonRoot: true`, `seccompProfile: RuntimeDefault`, all capabilities dropped, no privilege escalation. The pod UID/GID and fsGroup default to 1000 / 1000 / 1002 and can be moved cluster-wide:
+Pods get sensible security context defaults: `runAsNonRoot: true`, `seccompProfile: RuntimeDefault`, all capabilities dropped, no privilege escalation. The pod UID/GID default to 1000 / 1000; no fsGroup is set unless configured (kubelet then changes the group of writable volumes to it). All three can be set cluster-wide:
 
 ```yaml
 xGlobalUser:    1001

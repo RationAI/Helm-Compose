@@ -8,7 +8,8 @@
 
 {{- $defaultUser := default 1000 $.Values.xGlobalUser }}
 {{- $defaultGroup := default 1000 $.Values.xGlobalGroup }}
-{{- $defaultFsGroup := default 1002 $.Values.xGlobalFsGroup }}
+{{- /* no default: fsGroup is set only when configured (xGlobalFsGroup or pod.fsGroup) */}}
+{{- $defaultFsGroup := $.Values.xGlobalFsGroup }}
 
 {{- $definesPorts := or $context.ports (and $context.port $context.pod.targetPort) }}
 {{- if $definesPorts }}
@@ -104,8 +105,10 @@ spec:
 {{- end }}
       terminationGracePeriodSeconds: {{ default 5 $context.pod.terminationGracePeriodSeconds }}
       securityContext:
-        fsGroup: {{ default $defaultFsGroup $context.pod.fsGroup }}
+{{- with ($context.pod.fsGroup | default $defaultFsGroup) }}
+        fsGroup: {{ . }}
         fsGroupChangePolicy: OnRootMismatch
+{{- end }}
         runAsNonRoot: true
         seccompProfile:
           type: RuntimeDefault

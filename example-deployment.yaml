@@ -38,7 +38,7 @@ xAdditionalNoProxy:
 
 xGlobalUser: 1000    #optionally define global user to run as, overridable, default 1000
 xGlobalGroup: 1000   #optionally define global user to run as, overridable, default 1000
-xGlobalFsGroup: 1002 #optionally define global mount group, overridable, default 1002
+xGlobalFsGroup: 1002 #optionally define global mount group, overridable, default none (no fsGroup)
 
 # DOCS: Service structure docs
 # Note that services might include additional compulsory fields, this is just the commons. 

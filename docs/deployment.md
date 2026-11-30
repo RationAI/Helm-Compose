@@ -147,7 +147,7 @@ api:
 
 `subPath` is optional. Duplicate `name`s across the list are deduplicated automatically (useful when `init` and `pod` share a volume). Targets that are neither `pvc` nor `configmap` cause a render-time failure.
 
-`readOnly: true` mounts the volume read-only: it sets `readOnly` on the container's volumeMount and, for `pvc` targets, on the `persistentVolumeClaim` source too (the first entry wins when a `name` repeats). Besides preventing writes, the volume-source flag makes kubelet skip the recursive `fsGroup` ownership change on CSI volumes. Every pod gets `fsGroup` + `fsGroupChangePolicy: OnRootMismatch`, and on mounts whose root never takes the group (S3 buckets, foreign NFS exports) kubelet re-walks every file on each pod start — visible as `VolumePermissionChangeInProgress` events and pods stuck in `ContainerCreating`. Mark such mounts `readOnly` whenever the app does not write to them. The same field works on `init.pvc` entries (mount only; the volume source comes from `pod.pvc`).
+`readOnly: true` mounts the volume read-only: it sets `readOnly` on the container's volumeMount and, for `pvc` targets, on the `persistentVolumeClaim` source too (the first entry wins when a `name` repeats). Besides preventing writes, the volume-source flag makes kubelet skip the recursive `fsGroup` ownership change on CSI volumes. When an `fsGroup` is set (`xGlobalFsGroup` or `pod.fsGroup`), pods get `fsGroupChangePolicy: OnRootMismatch` too, and on mounts whose root never takes the group (S3 buckets, foreign NFS exports) kubelet re-walks every file on each pod start — visible as `VolumePermissionChangeInProgress` events and pods stuck in `ContainerCreating`. Mark such mounts `readOnly` whenever the app does not write to them. The same field works on `init.pvc` entries (mount only; the volume source comes from `pod.pvc`).
 
 A `target`-less entry is an `emptyDir`. By default it is disk-backed and unbounded; add `medium: Memory` to make it a RAM-backed tmpfs and/or `sizeLimit` to cap it. The common case is `/dev/shm` for workloads that need a large shared-memory segment (the Kubernetes equivalent of Docker's `ipc: host` / `--shm-size`), e.g. vLLM inter-GPU IPC buffers.
 
@@ -394,7 +394,7 @@ api:
 
 ## Overriding security context
 
-Defaults: `runAsUser: 1000`, `runAsGroup: 1000`, `fsGroup: 1002`, `runAsNonRoot: true`, all capabilities dropped, no privilege escalation. To override per-service:
+Defaults: `runAsUser: 1000`, `runAsGroup: 1000`, no `fsGroup`, `runAsNonRoot: true`, all capabilities dropped, no privilege escalation. Without `fsGroup` kubelet leaves volume ownership alone; set one only when the pod must write to a volume whose files it does not own. To override per-service:
 
 ```yaml
 api:
